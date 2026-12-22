@@ -389,6 +389,18 @@ class PayrollSafetyTests(ApiTestCase):
         record = ActualWorkRecord.objects.get(employee=self.staff_employee, work_date=date(2026, 3, 10))
         self.assertEqual(record.status, ActualWorkRecord.Status.PENDING)
 
+    def test_manager_cannot_approve_a_correction_they_submitted(self):
+        correction = AttendanceCorrectionRequest.objects.create(
+            employee=self.staff_employee, branch=self.branch_a, work_date=date(2026, 3, 11),
+            requested_start=time(9, 0), requested_end=time(18, 0), reason='typo',
+            submitted_by=self.branch_a_user,
+        )
+        self.login_as(self.branch_a_user)
+        resp = self.client.post(f'/api/attendance-corrections/{correction.id}/approve/')
+        self.assertEqual(resp.status_code, 403)
+        correction.refresh_from_db()
+        self.assertEqual(correction.status, AttendanceCorrectionRequest.Status.PENDING)
+
     def test_staff_cannot_write_an_attendance_record_directly(self):
         self.login_as(self.staff_user)
         resp = self.client.post('/api/actual-work-records/', {

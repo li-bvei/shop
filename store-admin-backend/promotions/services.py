@@ -223,6 +223,13 @@ def _note_pin_failure(phone):
     return burst, day
 
 
+def note_guest_lookup_failure(phone):
+    """Count a failed phone + birthday lookup against the same per-phone
+    budget as a wrong PIN. The read-only login only needs the birthday
+    (~366 guesses), so without this a per-IP limit was its only brake."""
+    return _note_pin_failure(phone)
+
+
 def _clear_pin_failures(phone):
     burst_key, day_key = _pin_fail_keys(phone)
     cache.delete(burst_key)

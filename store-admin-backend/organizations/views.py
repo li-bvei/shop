@@ -5,6 +5,7 @@ from rest_framework.views import APIView
 from accounts.models import User
 from accounts.services import guard_account_deactivation, guard_account_deletion, validate_new_password
 from branches.models import Branch
+from branches.services import guard_branch_deletion
 from common.features import FEATURE_REGISTRY, feature_state_for_org
 from common.permissions import IsPlatformSuperuser
 from staff.models import StaffMember
@@ -191,8 +192,7 @@ class PlatformBranchDetailView(APIView):
 
     def delete(self, request, branch_id):
         branch = self._get_branch_or_404(branch_id)
-        if branch.users.exists():
-            raise ValidationError({'detail': ['branch-has-accounts']})
+        guard_branch_deletion(branch)
         branch.delete()
         return Response(status=204)
 
@@ -309,7 +309,9 @@ class PlatformUserSetActiveView(APIView):
     permission_classes = [IsPlatformSuperuser]
 
     def post(self, request, user_id):
-        user = User.objects.filter(id=user_id).first()
+        # Same is_superuser=False scope as every other platform account
+        # endpoint: one platform operator can't lock another out from here.
+        user = User.objects.filter(id=user_id, is_superuser=False).first()
         if not user:
             raise NotFound('user-not-found')
         is_active = bool(request.data.get('is_active'))

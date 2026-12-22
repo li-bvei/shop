@@ -55,7 +55,9 @@ _PATH_FEATURE_PREFIXES = (
     ('promotions/vouchers', 'promotions'),
     ('promotions/risk-events', 'promotions'),
     ('promotions/staff-permissions', 'promotions'),
-    ('lottery/', 'lottery'),
+    ('promotions/redemption-options', 'promotions'),
+    # No trailing slash: feature_for_path appends one itself.
+    ('lottery', 'lottery'),
 )
 
 

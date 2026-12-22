@@ -123,7 +123,32 @@ class UserSerializer(serializers.ModelSerializer):
             validate_new_password(attrs['password'], user=probe)
 
         role = attrs.get('role', self.instance.role if self.instance else None)
-        if role == User.Role.STAFF:
+        if self.instance is not None and self.instance.role == User.Role.ADMIN and role != User.Role.ADMIN:
+            # Demoting an admin must hit the same guards as disabling or
+            # deleting one — otherwise a PATCH {"role": "branch"} could
+            # leave the Organization with no admin at all.
+            request = self.context.get('request')
+            if request is not None and self.instance == request.user:
+                raise serializers.ValidationError({'role': ['cannot-change-own-role']})
+            other_active_admins = User.objects.filter(
+                role=User.Role.ADMIN, organization_id=self.instance.organization_id, is_active=True,
+            ).exclude(pk=self.instance.pk)
+            if not other_active_admins.exists():
+                raise serializers.ValidationError({'role': ['at least one active admin account must remain.']})
+
+        if role == User.Role.ADMIN:
+            # Admins see every branch; a stale branch/employee link would
+            # only confuse BranchScopedQuerysetMixin-style checks later.
+            attrs['branch'] = None
+            attrs['staff_member'] = None
+        elif role == User.Role.BRANCH:
+            branch = attrs.get('branch', self.instance.branch if self.instance else None)
+            if not branch:
+                # A branch account with no branch can log in but every
+                # branch-scoped list comes back empty.
+                raise serializers.ValidationError({'branchId': ['Required for branch-role accounts.']})
+            attrs['staff_member'] = None
+        elif role == User.Role.STAFF:
             staff_member = attrs.get('staff_member', self.instance.staff_member if self.instance else None)
             if not staff_member:
                 raise serializers.ValidationError({'staffMemberId': ['Required for staff-role accounts.']})

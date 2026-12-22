@@ -119,4 +119,9 @@ class PurchaseRecordSerializer(serializers.ModelSerializer):
             branch = request.user.branch
         if branch and supplier and branch.organization_id != supplier.organization_id:
             raise serializers.ValidationError({'supplier': ['supplier-outside-organization']})
+        if (
+            supplier and request and request.user.is_authenticated
+            and supplier.organization_id != request.user.organization_id
+        ):
+            raise serializers.ValidationError({'supplier': ['supplier-outside-organization']})
         return attrs

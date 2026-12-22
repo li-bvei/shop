@@ -8,6 +8,7 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from common.permissions import ScopedBranchFieldsMixin
 from staff.models import StaffMember
 
 from . import attendance
@@ -383,7 +384,7 @@ class ActualWorkRecordFilter(django_filters.FilterSet):
         return queryset.filter(exceptional) if value else queryset.exclude(exceptional)
 
 
-class ActualWorkRecordViewSet(viewsets.ModelViewSet):
+class ActualWorkRecordViewSet(ScopedBranchFieldsMixin, viewsets.ModelViewSet):
     """admin: confirm/lock/unlock anywhere. branch: confirm only its own
     branch's records, and only while not yet admin_locked. staff: read-only,
     own records — this system has no time-clock hardware, so actual
@@ -731,6 +732,9 @@ class AttendanceCorrectionRequestViewSet(AttendanceScopedMixin, mixins.CreateMod
         self._require_manager()
         correction = self.get_object()
         self._require_pending(correction)
+        if correction.submitted_by_id == request.user.id:
+            # See the class docstring: approval is the second pair of eyes.
+            raise PermissionDenied('cannot-approve-own-correction')
         record, applied = attendance.apply_correction(correction, actor=request.user)
         if not applied:
             # The day is admin-locked: an approval must not silently do

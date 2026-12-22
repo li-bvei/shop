@@ -1,10 +1,11 @@
 from rest_framework import viewsets
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import PermissionDenied
 
 from paymentmethods.models import seed_default_payment_methods
 from scheduling.services import seed_default_schedule_setting
 
 from .models import Branch
+from .services import guard_branch_deletion
 from .serializers import BranchSerializer
 
 
@@ -45,6 +46,5 @@ class BranchViewSet(viewsets.ModelViewSet):
 
     def perform_destroy(self, instance):
         self._deny_non_admin_write()
-        if instance.users.exists():
-            raise ValidationError('branch-has-accounts')
+        guard_branch_deletion(instance)
         instance.delete()

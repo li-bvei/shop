@@ -20,6 +20,29 @@ class BranchDeletionTests(ApiTestCase):
         self.assertEqual(resp.status_code, 204)
 
 
+    def test_cannot_delete_branch_that_still_has_business_data(self):
+        # No accounts, but an employee record: deleting would cascade it
+        # (and every shift/wage row under it) away.
+        from staff.models import StaffMember
+        branch = Branch.objects.create(
+            id='data-branch', organization=self.org, code='data-branch', name_zh='有数据', name_ja='データあり',
+        )
+        StaffMember.objects.create(name='TEST', branch=branch, employment_type=StaffMember.EmploymentType.HOURLY)
+        self.login_as(self.admin)
+        resp = self.client.delete(f'/api/branches/{branch.id}/')
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('branch-has-data', str(resp.data))
+        self.assertTrue(Branch.objects.filter(id=branch.id).exists())
+
+    def test_seed_rows_alone_do_not_block_deletion(self):
+        self.login_as(self.admin)
+        resp = self.client.post('/api/branches/', {
+            'id': 'seeded-branch', 'name_zh': '新分店', 'name_ja': '新支店',
+        }, format='json')
+        self.assertEqual(resp.status_code, 201)
+        resp = self.client.delete('/api/branches/seeded-branch/')
+        self.assertEqual(resp.status_code, 204, resp.data)
+
 class BranchCreationSeedsPaymentMethodsTests(ApiTestCase):
     def test_new_branch_gets_default_payment_methods(self):
         self.login_as(self.admin)

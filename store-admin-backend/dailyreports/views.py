@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from branches.models import Branch
-from common.permissions import BranchScopedQuerysetMixin
+from common.permissions import BranchScopedQuerysetMixin, branches_in_scope
 
 from .models import CashRegisterDefaults, DailyReport, DailyReportHistory
 from .report_lock import UNLOCK_TOKEN_TTL_SECONDS, issue_unlock_token, unlock_token_is_valid
@@ -72,6 +72,8 @@ class DailyReportViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
             branch_id = request.user.branch_id
         keyword = request.query_params.get('q', '')
         if not branch_id:
+            return Response([])
+        if not branches_in_scope(request.user).filter(id=branch_id).exists():
             return Response([])
 
         records = []

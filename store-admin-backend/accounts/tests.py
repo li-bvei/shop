@@ -166,6 +166,53 @@ class UserViewSetTests(ApiTestCase):
         self.assertEqual(resp.status_code, 201, resp.data)
 
 
+class AccountRoleIntegrityTests(ApiTestCase):
+    def test_admin_can_demote_another_admin_to_branch(self):
+        second_admin = User.objects.create_user(
+            username='test-admin-2', password=TEST_PASSWORD, role=User.Role.ADMIN, organization=self.org,
+        )
+        self.login_as(self.admin)
+        resp = self.client.patch(
+            f'/api/users/{second_admin.id}/', {'role': 'branch', 'branchId': self.branch_a.id}, format='json',
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        second_admin.refresh_from_db()
+        self.assertEqual(second_admin.role, User.Role.BRANCH)
+        self.assertEqual(second_admin.branch_id, self.branch_a.id)
+
+    def test_cannot_demote_self(self):
+        User.objects.create_user(
+            username='test-admin-2', password=TEST_PASSWORD, role=User.Role.ADMIN, organization=self.org,
+        )
+        self.login_as(self.admin)
+        resp = self.client.patch(
+            f'/api/users/{self.admin.id}/', {'role': 'branch', 'branchId': self.branch_a.id}, format='json',
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.admin.refresh_from_db()
+        self.assertEqual(self.admin.role, User.Role.ADMIN)
+
+    def test_branch_account_requires_a_branch(self):
+        self.login_as(self.admin)
+        resp = self.client.post('/api/users/', {
+            'account': 'branchless', 'password': 'correcthorsebattery9', 'displayName': 'X',
+            'role': 'branch', 'branchId': None,
+        }, format='json')
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('branchId', resp.data)
+        resp = self.client.patch(f'/api/users/{self.branch_a_user.id}/', {'branchId': None}, format='json')
+        self.assertEqual(resp.status_code, 400)
+
+    def test_admin_account_never_keeps_a_branch(self):
+        self.login_as(self.admin)
+        resp = self.client.post('/api/users/', {
+            'account': 'admin-with-branch', 'password': 'correcthorsebattery9', 'displayName': 'X',
+            'role': 'admin', 'branchId': self.branch_a.id,
+        }, format='json')
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertIsNone(User.objects.get(username='admin-with-branch').branch_id)
+
+
 class AccountDeactivationTests(ApiTestCase):
     def test_admin_disables_and_re_enables_a_branch_account(self):
         self.login_as(self.admin)

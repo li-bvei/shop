@@ -10,7 +10,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
-from common.permissions import BranchScopedQuerysetMixin
+from common.permissions import BranchScopedQuerysetMixin, branches_in_scope
 
 from branches.models import Branch
 from .models import PurchaseItemSeed, PurchaseRecord, Supplier, SupplierMonthlyPayableOverride
@@ -318,6 +318,8 @@ class PurchaseRecordViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
 
         qs = self.get_queryset().filter(supplier_id=supplier_id)
         branch_id = request.user.branch_id if request.user.role != request.user.Role.ADMIN else request.query_params.get('branch')
+        if branch_id and not branches_in_scope(request.user).filter(id=branch_id).exists():
+            return Response([])
         if branch_id:
             qs = qs.filter(branch_id=branch_id)
         if keyword:

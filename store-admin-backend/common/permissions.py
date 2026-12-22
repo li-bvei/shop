@@ -1,8 +1,71 @@
+from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import BasePermission
 
 
-class BranchScopedQuerysetMixin:
+def branches_in_scope(user):
+    """Branches `user` may reference in a request body: every branch of its
+    Organization for an admin, only its own branch otherwise."""
+    from branches.models import Branch
+
+    if user.role == user.Role.ADMIN:
+        return Branch.objects.filter(organization_id=user.organization_id)
+    return Branch.objects.filter(id=user.branch_id)
+
+
+def scope_branch_fields(serializer, user):
+    """Narrow every writable Branch primary-key field on `serializer` to
+    `branches_in_scope(user)`, and for non-admins rewrite any such field in
+    the incoming data to the caller's own branch.
+
+    ModelSerializer generates `branch` as PrimaryKeyRelatedField over
+    Branch.objects.all(), so validate() used to run its cross-field checks
+    (employee belongs to branch, supplier in branch's org, copy that
+    branch's report…) against *any* tenant's branch, and only afterwards
+    did the view swap in the caller's own branch at save time. Doing both
+    here, before validation, closes that whole class of hole in one place
+    while keeping the long-standing "a branch account always writes to its
+    own branch" behaviour (no new 400 for a stale branch id in a form)."""
+    from collections.abc import Mapping
+
+    from branches.models import Branch
+
+    if not getattr(user, 'is_authenticated', False):
+        return serializer
+    target = getattr(serializer, 'child', serializer)
+    fields = getattr(target, 'fields', None)
+    if not fields:
+        return serializer
+    names = []
+    for name, field in fields.items():
+        if (
+            isinstance(field, serializers.PrimaryKeyRelatedField)
+            and not field.read_only
+            and field.queryset is not None
+            and field.queryset.model is Branch
+        ):
+            field.queryset = branches_in_scope(user)
+            names.append(name)
+
+    data = getattr(serializer, 'initial_data', None)
+    if names and user.role != user.Role.ADMIN and target is serializer and isinstance(data, Mapping):
+        present = [n for n in names if n in data]
+        if present:
+            data = data.copy()
+            for n in present:
+                data[n] = user.branch_id
+            serializer.initial_data = data
+    return serializer
+
+
+class ScopedBranchFieldsMixin:
+    """ViewSet mixin: apply scope_branch_fields to every serializer."""
+
+    def get_serializer(self, *args, **kwargs):
+        return scope_branch_fields(super().get_serializer(*args, **kwargs), self.request.user)
+
+
+class BranchScopedQuerysetMixin(ScopedBranchFieldsMixin):
     """Restrict a viewset to the requesting user's Organization, and
     further to its own branch unless it's an admin: admins see/write every
     branch *in their own Organization*, branch accounts only ever see/write

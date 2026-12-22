@@ -101,6 +101,9 @@ class StockViewSet(BranchScopedQuerysetMixin, viewsets.ReadOnlyModelViewSet):
             quantity = Decimal(str(request.data.get('quantity')))
         except (InvalidOperation, TypeError):
             raise ValidationError({'quantity': ['Invalid.']})
+        if not quantity.is_finite():
+            # Decimal('NaN') / Decimal('Infinity') parse fine but 500 later.
+            raise ValidationError({'quantity': ['Invalid.']})
 
         stock, _record = adjust_stock(
             branch=branch, product=product, transaction_type=transaction_type,

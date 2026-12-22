@@ -617,6 +617,36 @@ class GuestApiTests(ApiTestCase):
         self.assertNotIn('card_token', ok.data)
         self.assertNotIn('pc_guest', ok.cookies)
 
+    def test_readonly_login_hides_voucher_codes(self):
+        reg = self.client.post('/api/guest/register/', {
+            'store_token': self.store_token, 'phone': '09012345678', 'birthday_md': '03-07', 'consent': True,
+        }, format='json')
+        customer = Customer.objects.get(card_token=reg.data['card_token'])
+        Voucher.objects.create(
+            customer=customer, campaign=self.campaign, branch=self.branch_a, source=Voucher.Source.LOTTERY,
+            reward_type=RewardType.DRINK, redemption_code='SECRETCODE01', expires_at=timezone.now() + timedelta(days=7),
+        )
+        ok = self.client.post('/api/guest/login/', {'phone': '09012345678', 'birthday_md': '03-07'}, format='json')
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(len(ok.data['vouchers']), 1)
+        self.assertEqual(ok.data['vouchers'][0]['redemption_code'], '')
+        self.assertNotIn('SECRETCODE01', str(ok.content))
+
+    def test_readonly_login_locks_a_phone_after_repeated_wrong_birthdays(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.client.post('/api/guest/register/', {
+            'store_token': self.store_token, 'phone': '09012345678', 'birthday_md': '03-07', 'consent': True,
+        }, format='json')
+        for md in ('01-01', '01-02', '01-03', '01-04', '01-05'):
+            wrong = self.client.post('/api/guest/login/', {'phone': '09012345678', 'birthday_md': md}, format='json')
+            self.assertEqual(wrong.status_code, 400)
+        # Even the right birthday is refused now — the per-phone budget is spent.
+        locked = self.client.post('/api/guest/login/', {'phone': '09012345678', 'birthday_md': '03-07'}, format='json')
+        self.assertEqual(locked.status_code, 400)
+        self.assertIn('pin-recovery-locked', str(locked.data))
+        cache.clear()
+
 
 class PinRecoveryTests(ApiTestCase):
     def setUp(self):

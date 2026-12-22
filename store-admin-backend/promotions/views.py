@@ -31,8 +31,8 @@ from .serializers import (
 )
 from .services import (
     GUEST_COOKIE_MAX_AGE, GUEST_COOKIE_NAME, AmbiguousGuestLookup, adjust_points, campaign_is_open,
-    delete_customer_by_phone, draw_lottery, guest_redeem_voucher, load_store_token, record_checkin,
-    recover_card, redeem_catalog_option, redeem_points, redeem_voucher, register_customer,
+    delete_customer_by_phone, draw_lottery, guest_redeem_voucher, load_store_token, note_guest_lookup_failure,
+    pin_recovery_locked, record_checkin, recover_card, redeem_catalog_option, redeem_points, redeem_voucher, register_customer,
     resolve_active_campaign, set_customer_pin, staff_can, touch_customer_seen, verify_spend,
     void_spend_verification,
 )
@@ -263,6 +263,8 @@ class GuestLoginView(APIView):
             raise ValidationError({'detail': ['login-failed']})
         if not birthday_md:
             raise ValidationError({'birthday_md': ['birthday-md-required']})
+        if pin_recovery_locked(phone):
+            raise ValidationError({'detail': ['pin-recovery-locked']})
         org = serializer.validated_data.get('org') or ''
 
         qs = (
@@ -275,6 +277,7 @@ class GuestLoginView(APIView):
         matches = list(qs[:5])
         if not matches:
             # Same error whether the phone is unknown or the birthday wrong.
+            note_guest_lookup_failure(phone)
             raise ValidationError({'detail': ['login-failed']})
         if len(matches) > 1:
             return Response(_recovery_options(matches))
@@ -282,6 +285,10 @@ class GuestLoginView(APIView):
         customer = matches[0]
         touch_customer_seen(customer)
         payload = _card_payload(customer)
+        # "Can view, never take": a voucher code is all staff need to redeem
+        # it at the counter, so the birthday-only view must not carry one.
+        for voucher in payload['vouchers']:
+            voucher['redemption_code'] = ''
         payload['readonly'] = True
         return Response(payload)
 

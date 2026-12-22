@@ -32,6 +32,12 @@ class SupplierSerializer(serializers.ModelSerializer):
             return override
         month = self.context.get('payable_month') or timezone.localdate().replace(day=1)
         branch_id = self.context.get('payable_branch_id')
+        if not branch_id and 'branch_payables' in self.context and self.context.get('branch_payables_complete'):
+            # All branches (admin): the sum of each branch's payable, where a
+            # branch's manual figure replaces its purchases. Summing purchase
+            # records alone left every manual correction out of the total
+            # (and out of the PDF built from it).
+            return sum((bp['amount'] for bp in self.get_branch_payables(obj)), 0)
         records = obj.purchase_records.filter(date__year=month.year, date__month=month.month)
         if branch_id:
             records = records.filter(branch_id=branch_id)

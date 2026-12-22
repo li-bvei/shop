@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { digitsOnly } from '@/utils/numericInput'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -196,10 +197,11 @@ function parseCheckinScan(payload: string): { token: string; live: LiveQrProof |
   }
 }
 
-async function onCheckinScan(payload: string) {
-  checkinScanning.value = false
+// The camera hands every code it reads to this, and stays on until one is a
+// store QR that checks in. Anything else (a menu QR, a stale live code) comes
+// back as a message for the scanner to show instead of closing it.
+async function onCheckinScan(payload: string): Promise<string | null> {
   const { token, live } = parseCheckinScan(payload)
-  if (!token || busy.value) return
   busy.value = true
   try {
     const r = await guestCheckin(token, live)
@@ -208,20 +210,23 @@ async function onCheckinScan(payload: string) {
     window.setTimeout(() => (bonusMsg.value = ''), 3400)
     await load()
     tab.value = 'home'
+    return null
   } catch (err) {
     const body = err instanceof ApiError ? JSON.stringify(err.body) : ''
-    window.alert(
-      body.includes('live-qr-required') || body.includes('live-qr-stale')
-        ? t('guest.checkinNeedsLiveQr')
-        : t('guest.checkinFailed'),
-    )
+    if (body.includes('live-qr-required') || body.includes('live-qr-stale')) return t('guest.checkinNeedsLiveQr')
+    if (body.includes('store-token-invalid')) return t('guest.checkinNotStoreQr')
+    return t('guest.checkinFailed')
   } finally {
     busy.value = false
   }
 }
 
 async function load() {
-  loading.value = true
+  // The placeholder only stands in for the first load. A refresh (the 3 s
+  // poll, after a spin or an exchange) keeps the card on screen: swapping it
+  // out for 「読み込み中」 made the whole page flash and dropped focus.
+  const firstLoad = !card.value
+  if (firstLoad) loading.value = true
   loadError.value = false
   try {
     if (readonly.value) {
@@ -256,7 +261,8 @@ async function load() {
       router.replace({ name: 'guest-card' })
     }
   } catch {
-    loadError.value = true
+    // A failed refresh keeps showing the card it already has.
+    if (firstLoad) loadError.value = true
   } finally {
     loading.value = false
   }
@@ -588,8 +594,8 @@ onBeforeUnmount(() => {
             <strong>{{ activeVouchers.length }}</strong>
           </div>
           <button
-            v-for="v in activeVouchers"
-            :key="v.redemptionCode"
+            v-for="(v, i) in activeVouchers"
+            :key="v.redemptionCode || `readonly-${i}`"
             type="button"
             class="coupon-row"
             @click="voucherModal = v"
@@ -601,7 +607,8 @@ onBeforeUnmount(() => {
                 <template v-if="v.minSpendYen"> · {{ t('guest.voucherMinSpend', { yen: v.minSpendYen.toLocaleString('ja-JP') }) }}</template>
               </small>
             </span>
-            <span class="coupon-code">{{ v.redemptionCode }}</span>
+            <!-- The read-only (phone + birthday) view gets no codes. -->
+            <span v-if="v.redemptionCode" class="coupon-code">{{ v.redemptionCode }}</span>
           </button>
           <p class="coupon-hint">{{ t('guest.voucherHint') }}</p>
         </section>
@@ -769,7 +776,7 @@ onBeforeUnmount(() => {
             autocomplete="off"
             maxlength="6"
             :placeholder="t('guest.pinPlaceholder')"
-            @input="pinValue = pinValue.replace(/\D/g, '').slice(0, 6)"
+            @input="pinValue = digitsOnly(pinValue, 6)"
           />
           <p v-if="pinError" class="pin-error">{{ pinError }}</p>
           <button
@@ -802,7 +809,7 @@ onBeforeUnmount(() => {
       </nav>
     </template>
 
-    <QrScanner v-if="checkinScanning" @decode="onCheckinScan" @close="checkinScanning = false" />
+    <QrScanner v-if="checkinScanning" :handle="onCheckinScan" @close="checkinScanning = false" />
 
     <GuestOnboarding v-if="showOnboarding && card" :card="card" @close="closeOnboarding" />
 
@@ -878,8 +885,10 @@ onBeforeUnmount(() => {
     <div v-if="voucherModal" class="modal-overlay" @click.self="voucherModal = null">
       <div class="modal">
         <p class="modal-title">{{ voucherModal.label }}</p>
-        <QrCanvas :value="voucherModal.redemptionCode" :size="180" />
-        <span class="voucher-code big">{{ voucherModal.redemptionCode }}</span>
+        <template v-if="voucherModal.redemptionCode">
+          <QrCanvas :value="voucherModal.redemptionCode" :size="180" />
+          <span class="voucher-code big">{{ voucherModal.redemptionCode }}</span>
+        </template>
         <p class="modal-voucher-note">
           {{ t('guest.voucherExpires', { date: shortDate(voucherModal.expiresAt) }) }}
           <template v-if="voucherModal.minSpendYen">

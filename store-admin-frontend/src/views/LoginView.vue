@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
@@ -7,6 +7,7 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { House } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { getAccessToken } from '@/api/http'
+import LangSwitch from '@/components/LangSwitch.vue'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -22,10 +23,11 @@ const formRef = ref<FormInstance>()
 const submitting = ref(false)
 const form = reactive({ account: '', password: '' })
 
-const rules: FormRules = {
+// computed so the messages follow the language switch on this page
+const rules = computed<FormRules>(() => ({
   account: [{ required: true, message: t('login.validateAccount'), trigger: 'blur' }],
   password: [{ required: true, message: t('login.validatePassword'), trigger: 'blur' }],
-}
+}))
 
 async function handleSubmit() {
   if (!formRef.value) return
@@ -37,8 +39,14 @@ async function handleSubmit() {
       const redirect = (route.query.redirect as string) || '/dashboard'
       router.push(redirect)
     } catch (err) {
-      const tooManyAttempts = err instanceof Error && err.message === 'too-many-attempts'
-      ElMessage.error(tooManyAttempts ? t('login.tooManyAttempts') : t('login.invalidCredentials'))
+      const reason = err instanceof Error ? err.message : ''
+      const messageKey = {
+        'too-many-attempts': 'login.tooManyAttempts',
+        'organization-suspended': 'login.organizationSuspended',
+        'server-error': 'login.serverError',
+        'network-error': 'login.networkError',
+      }[reason] ?? 'login.invalidCredentials'
+      ElMessage.error(t(messageKey))
     } finally {
       submitting.value = false
     }
@@ -48,6 +56,7 @@ async function handleSubmit() {
 
 <template>
   <div class="login-page">
+    <LangSwitch class="login-lang" :persist="false" />
     <div class="login-card">
       <div class="login-mark">
         <el-icon :size="28" color="#fff"><House /></el-icon>
@@ -60,7 +69,7 @@ async function handleSubmit() {
           <el-input v-model="form.account" :placeholder="t('login.accountPlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('login.password')" prop="password">
-          <el-input v-model="form.password" type="password" show-password placeholder="••••••••" />
+          <el-input v-model="form.password" type="password" show-password :placeholder="t('login.passwordPlaceholder')" />
         </el-form-item>
         <el-button type="primary" class="btn-primary" :loading="submitting" native-type="submit">
           {{ t('login.submit') }}
@@ -74,11 +83,18 @@ async function handleSubmit() {
 
 <style scoped>
 .login-page {
+  position: relative;
   min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--bg);
+}
+
+.login-lang {
+  position: absolute;
+  top: 16px;
+  right: 16px;
 }
 
 .login-card {
@@ -116,7 +132,9 @@ async function handleSubmit() {
 
 .login-card :deep(.el-form-item) {
   text-align: left;
-  margin-bottom: 14px;
+  /* Room for the one-line error under a field: at 14px the red text ran
+     into the next field's label. */
+  margin-bottom: 22px;
 }
 
 .login-card :deep(.el-form-item__label) {

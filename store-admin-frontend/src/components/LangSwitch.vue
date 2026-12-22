@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { usePreferenceStore } from '@/stores/preference'
 import type { AppLocale } from '@/i18n'
 
+const props = withDefaults(defineProps<{ persist?: boolean }>(), { persist: true })
 const preference = usePreferenceStore()
 
 const options = [
@@ -12,7 +13,7 @@ const options = [
 
 const modelValue = computed({
   get: () => preference.locale,
-  set: (value: AppLocale) => preference.setLocale(value),
+  set: (value: AppLocale) => preference.setLocale(value, props.persist),
 })
 </script>
 

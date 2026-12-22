@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import MoneyInput from '@/components/MoneyInput.vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { Plus, Edit, Delete, Switch } from '@element-plus/icons-vue'
@@ -35,8 +36,10 @@ const form = reactive({
   hireDate: null as string | null,
   leaveDate: null as string | null,
   note: '',
-  wageHourlyRate: 0,
-  wageTransportationAmount: 0,
+  // null until typed: an empty 時給 must stay empty (and be asked for),
+  // never become a silently-saved ¥1 or ¥0.
+  wageHourlyRate: null as number | null,
+  wageTransportationAmount: 0 as number | null,
   wageEffectiveFrom: todayJst(),
   wageNote: '',
 })
@@ -86,9 +89,9 @@ function resetForm() {
   form.hireDate = null
   form.leaveDate = null
   form.note = ''
-  form.wageHourlyRate = 0
+  form.wageHourlyRate = null
   form.wageTransportationAmount = 0
-  form.wageEffectiveFrom = form.hireDate ?? todayJst()
+  form.wageEffectiveFrom = todayJst()
   form.wageNote = ''
 }
 
@@ -110,17 +113,29 @@ function openEdit(row: StaffMember) {
   form.hireDate = row.hireDate
   form.leaveDate = row.leaveDate
   form.note = row.note
-  form.wageHourlyRate = row.wageSetting?.hourlyRate ?? 0
+  form.wageHourlyRate = row.wageSetting?.hourlyRate ?? null
   form.wageTransportationAmount = row.wageSetting?.transportationAmount ?? 0
   form.wageEffectiveFrom = row.wageSetting?.effectiveFrom ?? row.hireDate ?? todayJst()
   form.wageNote = row.wageSetting?.note ?? ''
   dialogVisible.value = true
 }
 
+// A new hire's wage normally starts on the hire date: while the 適用開始日
+// still shows its default, it follows the 入社日 (otherwise the days from
+// hire to today had no wage rule and month-end 確定 failed).
+watch(() => form.hireDate, (hireDate, previousHireDate) => {
+  if (editingId.value || !hireDate) return
+  if (form.wageEffectiveFrom === (previousHireDate ?? todayJst())) form.wageEffectiveFrom = hireDate
+})
+
 async function handleSubmit() {
   if (!formRef.value) return
   await formRef.value.validate(async (valid) => {
     if (!valid) return
+    if (form.employmentType !== 'regular_monthly' && !(form.wageHourlyRate && form.wageHourlyRate > 0)) {
+      ElMessage.warning(t('staff.validateHourlyRate'))
+      return
+    }
     submitting.value = true
     try {
       const payload: Omit<StaffMember, 'id'> = {
@@ -128,8 +143,8 @@ async function handleSubmit() {
         phone: form.phone, status: form.status, employmentType: form.employmentType,
         hireDate: form.hireDate, leaveDate: form.leaveDate, note: form.note,
         wageSetting: form.employmentType === 'regular_monthly' ? null : {
-          hourlyRate: form.wageHourlyRate,
-          transportationAmount: form.wageTransportationAmount,
+          hourlyRate: form.wageHourlyRate ?? 0,
+          transportationAmount: form.wageTransportationAmount ?? 0,
           effectiveFrom: form.wageEffectiveFrom || form.hireDate || todayJst(),
           note: form.wageNote,
         },
@@ -150,17 +165,25 @@ async function handleSubmit() {
 
 async function handleDelete(row: StaffMember) {
   try {
-    await ElMessageBox.confirm(t('staff.deleteConfirm'), t('common.confirm'), {
+    // Deleting also deletes the person's shifts, attendance and punch
+    // records — say so, and point at 退職 (status) for someone who left.
+    await ElMessageBox.confirm(t('staff.deleteConfirm', { name: row.name }), t('common.confirm'), {
       type: 'warning',
-      confirmButtonText: t('common.confirm'),
+      confirmButtonText: t('common.delete'),
       cancelButtonText: t('common.cancel'),
+      confirmButtonClass: 'el-button--danger',
     })
-    await deleteStaff(row.id)
-    ElMessage.success(t('common.deletedSuccess'))
-    await load()
   } catch {
-    // cancelled
+    return // cancelled
   }
+  try {
+    await deleteStaff(row.id)
+  } catch {
+    ElMessage.error(t('staff.deleteFailed'))
+    return
+  }
+  ElMessage.success(t('common.deletedSuccess'))
+  await load()
 }
 
 const transferDialogVisible = ref(false)
@@ -281,7 +304,7 @@ async function submitTransfer(force = false) {
       </el-table>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId ? t('staff.edit') : t('staff.add')" width="440px">
+    <el-dialog @closed="formRef?.clearValidate()" v-model="dialogVisible" :close-on-click-modal="false" :title="editingId ? t('staff.edit') : t('staff.add')" width="440px">
       <el-form ref="formRef" :model="form" :rules="rules" label-position="top">
         <el-form-item :label="t('staff.name')" prop="name">
           <el-input v-model="form.name" :placeholder="t('staff.namePlaceholder')" />
@@ -323,11 +346,11 @@ async function submitTransfer(force = false) {
         <div v-if="form.employmentType !== 'regular_monthly'" class="wage-settings">
           <h4>{{ t('staff.wageSettings') }}</h4>
           <div class="wage-grid">
-            <el-form-item :label="t('wages.hourlyRate')">
-              <el-input-number v-model="form.wageHourlyRate" :min="1" :controls="false" />
+            <el-form-item :label="t('wages.hourlyRate')" required>
+              <MoneyInput v-model="form.wageHourlyRate" />
             </el-form-item>
             <el-form-item :label="t('wages.transportationAmount2')">
-              <el-input-number v-model="form.wageTransportationAmount" :min="0" :controls="false" />
+              <MoneyInput v-model="form.wageTransportationAmount" />
             </el-form-item>
           </div>
           <el-form-item :label="t('wages.effectiveFrom')">
@@ -353,7 +376,7 @@ async function submitTransfer(force = false) {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="transferDialogVisible" :title="t('staff.transferTitle')" width="480px">
+    <el-dialog v-model="transferDialogVisible" :close-on-click-modal="false" :title="t('staff.transferTitle')" width="480px">
       <template v-if="transferTarget">
         <el-form label-position="top">
           <el-form-item :label="t('staff.name')">

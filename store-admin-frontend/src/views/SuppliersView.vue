@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { apiErrorText } from '@/api/http'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
@@ -15,6 +16,7 @@ import { useBranchStore } from '@/stores/branches'
 import { useAuthStore } from '@/stores/auth'
 import { formatCurrency, currentMonthJst, todayJst, branchDisplayName } from '@/utils/format'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import { parseNumericText, sanitizeNumericText } from '@/utils/numericInput'
 import { renderOffscreenToPdf } from '@/utils/pdfExport'
 
 const { t, locale } = useI18n()
@@ -77,6 +79,10 @@ function bankSummary(supplier: Supplier) {
 // viewing "全部分店". monthlyPayable's own aggregate stays the single source
 // of truth for the amount; this is purely a read-only breakdown of it.
 const showBranchBreakdown = computed(() => isAdmin.value && !selectedBranchId.value)
+// A manual payable belongs to one branch, so it can only be set with a branch
+// chosen (the server refuses one for "all branches" — it used to just fail).
+// The all-branch total already includes each branch's manual figure.
+const canEditPayable = computed(() => !isAdmin.value || !!selectedBranchId.value)
 
 function storeBranchLabel(branchId: string) {
   return branchDisplayName(branchStore.list.find((b) => b.id === branchId), locale.value, branchId)
@@ -134,7 +140,7 @@ async function handleDownload() {
     // Suppliers with nothing owed this month just pad out the sheet.
     const rows = suppliers.value.filter((s) => payableFor(s) !== 0)
 
-    await renderOffscreenToPdf(`供应商-${todayJst()}`, PDF_PAGE_WIDTH_PX, (root) => {
+    await renderOffscreenToPdf(`${t('suppliers.pdfFilePrefix')}-${todayJst()}`, PDF_PAGE_WIDTH_PX, (root) => {
       root.style.padding = '28px 32px'
       root.style.fontFamily = '"Hiragino Sans", "Microsoft YaHei", sans-serif'
       root.style.color = '#1a1a1a'
@@ -279,12 +285,19 @@ async function handleDelete(row: Supplier) {
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),
     })
-    await deleteSupplier(row.id)
-    ElMessage.success(t('common.deletedSuccess'))
-    await refreshSilently()
   } catch {
-    // cancelled
+    return // cancelled
   }
+  try {
+    await deleteSupplier(row.id)
+  } catch (err) {
+    // Still referenced elsewhere (PROTECT) or the request failed — say so
+    // instead of looking as if the click did nothing.
+    ElMessage.error(apiErrorText(err, 'common.deleteFailed'))
+    return
+  }
+  ElMessage.success(t('common.deletedSuccess'))
+  await refreshSilently()
 }
 
 async function handleEditPayable(row: Supplier) {
@@ -293,15 +306,21 @@ async function handleEditPayable(row: Supplier) {
       inputValue: row.payableOverride !== null ? String(row.payableOverride) : String(row.monthlyPayable),
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),
-      inputValidator: (value: string) => !value.trim() || (!Number.isNaN(Number(value)) && Number(value) >= 0),
+      // Full-width digits and "12,000" are fine; anything that is not a
+      // non-negative whole number is refused (not silently reshaped).
+      inputValidator: (value: string) => !value.trim() || /^\d+$/.test(sanitizeNumericText(value, { decimal: true, negative: true })),
     })
-    const trimmed = value.trim()
+    const amount = parseNumericText(sanitizeNumericText(value))
+    // OK without changing the figure: leave it automatic. Saving it would
+    // have pinned today's total as a manual figure, so later purchases
+    // stopped counting.
+    if (row.payableOverride === null && amount === Number(row.monthlyPayable)) return
     await setSupplierPayableOverride(
-      row.id, trimmed ? Number(trimmed) : null, selectedMonth.value, selectedBranchId.value || undefined,
+      row.id, amount, selectedMonth.value, selectedBranchId.value || undefined,
     )
     await refreshSilently()
   } catch (error) {
-    if (error !== 'cancel' && error !== 'close') ElMessage.error(t('common.saveFailed'))
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(apiErrorText(error, 'common.saveFailed'))
   }
 }
 
@@ -309,8 +328,8 @@ async function handleRestoreAutomatic(row: Supplier) {
   try {
     await setSupplierPayableOverride(row.id, null, selectedMonth.value, selectedBranchId.value || undefined)
     await refreshSilently()
-  } catch {
-    ElMessage.error(t('common.saveFailed'))
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, 'common.saveFailed'))
   }
 }
 </script>
@@ -361,10 +380,14 @@ async function handleRestoreAutomatic(row: Supplier) {
           <template #default="{ row }">
             <div class="payable-cell">
               <span class="payable-amount">{{ formatCurrency(payableFor(row)) }}</span>
-              <el-tag size="small" :type="isManual(row) ? 'warning' : 'info'" round>
+              <el-tag v-if="canEditPayable" size="small" :type="isManual(row) ? 'warning' : 'info'" round>
                 {{ isManual(row) ? t('suppliers.monthlyPayableManual') : t('suppliers.monthlyPayableAuto') }}
               </el-tag>
-              <el-button circle text :icon="EditPen" size="small" @click="handleEditPayable(row)" />
+              <el-button
+              circle text :icon="EditPen" size="small" :disabled="!canEditPayable"
+              :title="canEditPayable ? t('suppliers.editPayable') : t('suppliers.pickBranchToEditPayable')"
+              @click="handleEditPayable(row)"
+            />
               <el-button
                 v-if="isManual(row)" circle text :icon="Refresh" size="small"
                 :title="t('suppliers.restoreAutomatic')" @click="handleRestoreAutomatic(row)"
@@ -372,7 +395,7 @@ async function handleRestoreAutomatic(row: Supplier) {
             </div>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="110">
+        <el-table-column :label="t('common.actions')" width="110" fixed="right">
           <template #default="{ row }">
             <el-button circle text :icon="Edit" size="small" @click="openEdit(row)" />
             <el-button circle text :icon="Delete" size="small" @click="handleDelete(row)" />
@@ -397,10 +420,14 @@ async function handleRestoreAutomatic(row: Supplier) {
           </div>
           <div class="supplier-card-payable">
             <span class="payable-amount">{{ formatCurrency(payableFor(row)) }}</span>
-            <el-tag size="small" :type="isManual(row) ? 'warning' : 'info'" round>
+            <el-tag v-if="canEditPayable" size="small" :type="isManual(row) ? 'warning' : 'info'" round>
               {{ isManual(row) ? t('suppliers.monthlyPayableManual') : t('suppliers.monthlyPayableAuto') }}
             </el-tag>
-            <el-button circle text :icon="EditPen" size="small" @click="handleEditPayable(row)" />
+            <el-button
+              circle text :icon="EditPen" size="small" :disabled="!canEditPayable"
+              :title="canEditPayable ? t('suppliers.editPayable') : t('suppliers.pickBranchToEditPayable')"
+              @click="handleEditPayable(row)"
+            />
             <el-button
               v-if="isManual(row)" circle text :icon="Refresh" size="small"
               :title="t('suppliers.restoreAutomatic')" @click="handleRestoreAutomatic(row)"
@@ -429,8 +456,9 @@ async function handleRestoreAutomatic(row: Supplier) {
       </div>
     </div>
 
-    <el-dialog
+    <el-dialog @closed="formRef?.clearValidate()"
       v-model="dialogVisible"
+      :close-on-click-modal="false"
       :title="editingId ? t('suppliers.edit') : t('suppliers.add')"
       width="480px"
     >

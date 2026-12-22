@@ -35,7 +35,7 @@ const adminBranchNavItems: NavItem[] = [
 ]
 
 const staffNavItems: NavItem[] = [
-  { path: '/my-availability', icon: Calendar, labelKey: 'nav.myAvailability' },
+  { path: '/my-availability', icon: Calendar, labelKey: 'nav.myAvailability', feature: 'scheduling' },
   { path: '/my-attendance', icon: Clock, labelKey: 'nav.myAttendance', feature: 'scheduling' },
   { path: '/my-shifts', icon: Document, labelKey: 'nav.myShifts', feature: 'scheduling' },
   { path: '/my-wages', icon: Money, labelKey: 'nav.myWages', feature: 'wages' },

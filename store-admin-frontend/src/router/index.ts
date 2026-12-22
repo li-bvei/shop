@@ -1,14 +1,19 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { getGuestToken } from '@/api/guest'
+import { FEATURE_DISABLED_EVENT, SESSION_EXPIRED_EVENT } from '@/api/http'
 
 /** Where an account belongs by default. A platform super admin lives
  * entirely in the /platform console — never the per-chain operational
- * screens. */
-function homeRoute() {
+ * screens. Staff land on their availability page, which needs the
+ * scheduling module; without it, the guide is the one page always there. */
+export function homeRoute() {
   const auth = useAuthStore()
   if (auth.isSuperuser) return { name: 'platform-overview' }
-  return auth.role === 'staff' ? { name: 'my-availability' } : { name: 'dashboard' }
+  if (auth.role === 'staff') {
+    return auth.enabledFeatures.includes('scheduling') ? { name: 'my-availability' } : { name: 'guide' }
+  }
+  return { name: 'dashboard' }
 }
 
 const router = createRouter({
@@ -82,7 +87,7 @@ const router = createRouter({
           path: 'lottery',
           name: 'lottery',
           component: () => import('@/views/LotteryView.vue'),
-          meta: { roles: ['admin', 'branch', 'staff'] },
+          meta: { roles: ['admin', 'branch'], feature: 'lottery' },
         },
         {
           path: 'monthly-analysis',
@@ -179,7 +184,7 @@ const router = createRouter({
           path: 'my-availability',
           name: 'my-availability',
           component: () => import('@/views/staff/MyAvailabilityView.vue'),
-          meta: { roles: ['staff'] },
+          meta: { roles: ['staff'], feature: 'scheduling' },
         },
         {
           path: 'my-shifts',
@@ -224,6 +229,8 @@ const router = createRouter({
         },
       ],
     },
+    // Unknown URLs used to render an empty shell.
+    { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })
 
@@ -242,7 +249,8 @@ router.beforeEach((to) => {
   // Platform super admin lives only in the /platform console — the
   // per-chain operational screens (dashboards, daily reports, …) aren't
   // theirs to run.
-  if (auth.isLoggedIn && auth.isSuperuser && !String(to.path).startsWith('/platform/')) {
+  // Public pages (/pc guest card, /login?add=1) stay reachable.
+  if (auth.isLoggedIn && auth.isSuperuser && !to.meta.public && !String(to.path).startsWith('/platform/')) {
     return homeRoute()
   }
   // Route-level role gate — mirrors the backend's own permission checks,
@@ -264,6 +272,28 @@ router.beforeEach((to) => {
     return { name: 'feature-unavailable', query: { m: feature } }
   }
   return true
+})
+
+// A stored session that can no longer be refreshed used to leave the app
+// "logged in" with every request failing until a manual reload.
+window.addEventListener(SESSION_EXPIRED_EVENT, () => {
+  const auth = useAuthStore()
+  if (!auth.isLoggedIn) return
+  auth.logout()
+  const current = router.currentRoute.value
+  if (!current.meta.public) router.replace({ name: 'login', query: { redirect: current.fullPath } })
+})
+
+// The platform switched a module off while this tab was open: refresh the
+// entitlement list (so the nav drops it) and show the explanation page.
+window.addEventListener(FEATURE_DISABLED_EVENT, (event) => {
+  const auth = useAuthStore()
+  if (!auth.isLoggedIn) return
+  const feature = String((event as CustomEvent).detail ?? '')
+  auth.loadMe().catch(() => undefined)
+  if (router.currentRoute.value.name !== 'feature-unavailable') {
+    router.push({ name: 'feature-unavailable', query: feature ? { m: feature } : {} })
+  }
 })
 
 export default router

@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Clock, Printer, Refresh, WarningFilled, Lock } from '@element-plus/icons-vue'
 import { usePrintFit } from '@/composables/usePrintFit'
 import { useIsMobile } from '@/composables/useIsMobile'
+import { confirmDiscardChanges, useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
+import { useTodayJst } from '@/composables/useTodayJst'
 import DailyReportMobileForm from '@/components/mobile/DailyReportMobileForm.vue'
 import { fetchPaymentMethods, type PaymentMethodDef } from '@/api/masterData'
 import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
+import { staffDisplayName } from '@/utils/staffNames'
 import {
   fetchDailyReport,
   fetchPreviousDailyReport,
@@ -22,7 +25,7 @@ import { useBranchStore } from '@/stores/branches'
 import { fetchCashRegisterDefaults, type CashRegisterDefaults } from '@/api/cashRegisterDefaults'
 import { fetchOrganization } from '@/api/accounts'
 import { verifyReportUnlockPassword } from '@/api/reportLock'
-import { ApiError } from '@/api/http'
+import { ApiError, apiErrorText } from '@/api/http'
 import DailyReportForm, {
   CASH_REGISTER_DENOMINATIONS,
   CASH_REGISTER_EXPECTED_TOTAL,
@@ -84,6 +87,17 @@ const previousCashDay = ref<PreviousCashDay | null | undefined>(undefined)
 const submitting = ref(false)
 
 const reportForm = reactive<DailyReportFormData>(normalizeDailyReportFormData({}))
+// The form as last loaded / saved (JSON), so typed-in work is never thrown
+// away silently by switching branch/date, leaving the page or reloading.
+// '' until the first load finishes.
+const savedFormJson = ref('')
+const formDirty = computed(() => savedFormJson.value !== '' && JSON.stringify(reportForm) !== savedFormJson.value)
+function markFormSaved() { savedFormJson.value = JSON.stringify(reportForm) }
+useUnsavedChangesGuard(() => formDirty.value)
+// True while a branch/date is being loaded: saving then would send the
+// previous day's report id with the new date (and move that report).
+const loadingReport = ref(false)
+let reportLoadSeq = 0
 // The report's server-side updated_at as of the last successful load/save —
 // compared against the live server value at sync time to tell whether
 // someone else saved a newer version while this device was offline.
@@ -104,8 +118,17 @@ function refreshPendingDrafts() {
 // behave exactly as before this feature existed. A report is locked once
 // its date is before today AND this is true.
 const reportLockEnabled = ref(false)
+// Reactive today: past midnight the lock banner and its unlock button
+// appear (they never did, and every save failed), and the notice below
+// offers the new day. Also re-read when the server says a date is locked.
+const { today, refresh: refreshToday } = useTodayJst()
+// The date this page opened on by default. If the day changes while it is
+// still showing that date, say so rather than silently filing a new entry
+// under yesterday — or silently switching while yesterday's close is typed.
+const defaultReportDate = todayJst()
+const dayChangedSinceOpen = computed(() => today.value !== defaultReportDate && reportDate.value === defaultReportDate)
 function isDateLocked(date: string) {
-  return reportLockEnabled.value && date < todayJst()
+  return reportLockEnabled.value && date < today.value
 }
 // In-memory only (never persisted) — a page reload or navigating to a
 // different date re-locks, matching "unlocked for this editing session
@@ -137,8 +160,13 @@ async function promptForUnlockToken(): Promise<string | null> {
   try {
     const { token } = await verifyReportUnlockPassword(password)
     return token
-  } catch {
-    ElMessage.error(t('dailyReport.reportLockWrongPassword'))
+  } catch (err) {
+    // Only a rejected password is "wrong password": after too many tries
+    // the server refuses even the right one, which must be said as such.
+    const codes = err instanceof ApiError ? err.messages() : []
+    if (codes.includes('incorrect-password')) ElMessage.error(t('dailyReport.reportLockWrongPassword'))
+    else if (codes.includes('too-many-attempts')) ElMessage.error(t('login.tooManyAttempts'))
+    else ElMessage.error(apiErrorText(err))
     return null
   }
 }
@@ -571,7 +599,7 @@ const historyEditForm = ref<DailyReportFormData | null>(null)
 const historyEditDate = ref('')
 
 function staffName(id: string) {
-  return staffList.value.find((s) => s.id === id)?.name ?? id
+  return staffDisplayName(staffList.value, id, t('staff.statusInactive'))
 }
 
 function branchLabel(id: string) {
@@ -592,13 +620,26 @@ function formatDateTime(iso: string) {
 async function loadReport() {
   // A chain with no branch yet has no report to load.
   if (!branchId.value) return
+  // Only the latest request may fill the form: switching date twice quickly
+  // must not let the slower, older response land last.
+  const seq = ++reportLoadSeq
+  loadingReport.value = true
+  try {
+    await fillReport(seq)
+  } finally {
+    if (seq === reportLoadSeq) loadingReport.value = false
+  }
+}
+
+async function fillReport(seq: number) {
   const [staff, methods, seed, cashRegisterDefaults, previous] = await Promise.all([
-    fetchStaffByBranch(branchId.value),
+    fetchStaffByBranch(branchId.value, { includeInactive: true }),
     fetchPaymentMethods(branchId.value),
     fetchDailyReport(branchId.value, reportDate.value),
     fetchCashRegisterDefaults(branchId.value),
     loadPreviousCashDay(branchId.value, reportDate.value),
   ])
+  if (seq !== reportLoadSeq) return
   previousCashDay.value = previous.carryDay
 
   staffList.value = staff
@@ -646,6 +687,8 @@ async function loadReport() {
     ...createEmptyCashRegisterFloat(),
     ...(ownFloat ?? savedFloat ?? previous.prefillFloat ?? cashRegisterDefaults.denominationDefaults),
   }
+  await nextTick()
+  markFormSaved()
 }
 
 onMounted(async () => {
@@ -676,7 +719,17 @@ onBeforeUnmount(() => {
   window.removeEventListener('online', syncAllDrafts)
 })
 
-watch([branchId, reportDate], () => {
+// Set while a refused switch puts the old branch/date back, so that
+// restoring them does not load (or ask) again.
+let revertingSwitch = false
+watch([branchId, reportDate], async (_next, [oldBranch, oldDate]) => {
+  if (revertingSwitch) { revertingSwitch = false; return }
+  if (formDirty.value && !(await confirmDiscardChanges())) {
+    revertingSwitch = true
+    branchId.value = oldBranch
+    reportDate.value = oldDate
+    return
+  }
   mainUnlockToken.value = null
   loadReport()
 })
@@ -686,11 +739,12 @@ watch([branchId, reportDate], () => {
  * the amounts had NOT been saved (and why) — it just looked like the edit
  * silently didn't stick after a refresh. */
 function saveRejectedText(err: ApiError) {
-  const reasons = err.messages()
+  const reasons = err.displayMessages()
   return reasons.length ? `${t('dailyReport.saveRejected')}${reasons.join(' / ')}` : t('common.unexpectedError')
 }
 
 async function handleSubmit() {
+  if (loadingReport.value || submitting.value) return
   submitting.value = true
   try {
     const derived = computeDerived(reportForm, paymentMethods.value)
@@ -708,6 +762,7 @@ async function handleSubmit() {
       clearDraft(branchId.value, reportDate.value)
       refreshPendingDrafts()
       viewingUnsyncedDraft.value = false
+      savedFormJson.value = JSON.stringify(snapshot)
       const fresh = await fetchDailyReport(branchId.value, reportDate.value)
       reportUpdatedAt.value = fresh.updatedAt
       ElMessage.success(t('dailyReport.savedSuccess'))
@@ -717,6 +772,7 @@ async function handleSubmit() {
         // the report and hitting save — re-lock so the button reappears
         // instead of silently retrying as if it were a network blip.
         mainUnlockToken.value = null
+        refreshToday()
         ElMessage.error(t('dailyReport.reportLockExpired'))
         return
       }
@@ -735,6 +791,8 @@ async function handleSubmit() {
       })
       refreshPendingDrafts()
       viewingUnsyncedDraft.value = true
+      // Kept on this device as a draft, so leaving now loses nothing.
+      savedFormJson.value = JSON.stringify(snapshot)
       ElMessage({ type: 'warning', message: t('dailyReport.savedLocallyOffline'), duration: 5000 })
     }
   } finally {
@@ -750,7 +808,10 @@ async function handleSubmit() {
  * would lose real data instead of protecting it. */
 async function syncOneDraft(draft: DailyReportDraft): Promise<'synced' | 'conflict' | 'still-offline'> {
   const current = await fetchDailyReport(draft.branchId, draft.date)
-  if (draft.baseUpdatedAt && current.updatedAt && current.updatedAt !== draft.baseUpdatedAt) {
+  // Any save the draft did not start from is a conflict — including the day
+  // having been created elsewhere after this draft was made offline (no
+  // base): pushing the draft then silently replaced that newer save.
+  if ((current.updatedAt ?? null) !== (draft.baseUpdatedAt ?? null)) {
     return 'conflict'
   }
   const methods = await fetchPaymentMethods(draft.branchId)
@@ -769,21 +830,36 @@ async function syncAllDrafts() {
   try {
     const drafts = listDrafts()
     let syncedAny = false
+    // Drafts the server refuses stay on this device (nothing is lost) and
+    // are named once, instead of the first refusal aborting the whole sync.
+    const lockedDates: string[] = []
+    const rejectedDates: string[] = []
     for (const draft of drafts) {
-      let outcome: 'synced' | 'conflict' | 'still-offline'
+      let outcome: 'synced' | 'conflict' | 'still-offline' | 'locked' | 'rejected'
       try {
         outcome = await syncOneDraft(draft)
       } catch (err) {
-        if (!isNetworkFailure(err)) throw err
-        outcome = 'still-offline'
+        if (isNetworkFailure(err)) outcome = 'still-offline'
+        else if (err instanceof ApiError && err.status === 403) outcome = 'locked'
+        else if (err instanceof ApiError && err.status === 400) outcome = 'rejected'
+        else throw err
       }
       if (outcome === 'synced') syncedAny = true
       else if (outcome === 'conflict') await resolveDraftConflict(draft)
+      else if (outcome === 'locked') lockedDates.push(draft.date)
+      else if (outcome === 'rejected') rejectedDates.push(draft.date)
     }
     refreshPendingDrafts()
+    if (lockedDates.length) {
+      ElMessage({ type: 'warning', duration: 8000, message: t('dailyReport.draftLockedNotSynced', { dates: lockedDates.join('、') }) })
+    }
+    if (rejectedDates.length) {
+      ElMessage({ type: 'warning', duration: 8000, message: t('dailyReport.draftRejectedNotSynced', { dates: rejectedDates.join('、') }) })
+    }
     if (syncedAny) {
       ElMessage.success(t('dailyReport.draftSyncSuccess'))
-      if (!getDraft(branchId.value, reportDate.value)) await loadReport()
+      // Never reload over what the user is typing right now.
+      if (!getDraft(branchId.value, reportDate.value) && !formDirty.value) await loadReport()
     }
   } finally {
     syncingDrafts.value = false
@@ -1026,6 +1102,12 @@ async function handleDownload() {
         </div>
       </div>
 
+      <div v-if="dayChangedSinceOpen" class="no-print draft-banner" role="status">
+        <el-icon><WarningFilled /></el-icon>
+        <span>{{ t('dailyReport.dayChangedNotice', { date: reportDate }) }}</span>
+        <el-button size="small" @click="reportDate = today">{{ t('dailyReport.switchToToday') }}</el-button>
+      </div>
+
       <div v-if="pendingDrafts.length" class="no-print draft-banner">
         <el-icon><WarningFilled /></el-icon>
         <span>
@@ -1048,7 +1130,7 @@ async function handleDownload() {
       <DailyReportMobileForm
         v-if="isMobile && branchId"
         v-model:data="reportForm" :branch-id="branchId" :previous-day="previousCashDay"
-        :readonly="mainFormLocked" :saving="submitting" allow-cash-register-default-edits
+        :readonly="mainFormLocked" :saving="submitting" :loading="loadingReport" allow-cash-register-default-edits
         @save="handleSubmit" @history="openHistory"
       />
       <div v-else>
@@ -1061,7 +1143,7 @@ async function handleDownload() {
 
       <div v-if="!isMobile" class="submit-row no-print">
         <el-button :icon="Clock" @click="openHistory">{{ t('dailyReport.viewHistory') }}</el-button>
-        <el-button type="primary" :loading="submitting" :disabled="mainFormLocked" @click="handleSubmit">
+        <el-button type="primary" :loading="submitting" :disabled="mainFormLocked || loadingReport" @click="handleSubmit">
           {{ t('dailyReport.submit') }}
         </el-button>
       </div>
@@ -1094,10 +1176,10 @@ async function handleDownload() {
         <el-table-column :label="t('dailyReport.personInCharge')" width="100">
           <template #default="{ row }">{{ staffName(row.personInCharge) }}</template>
         </el-table-column>
-        <el-table-column :label="t('dailyReport.totalRevenue')" width="110">
+        <el-table-column :label="t('dailyReport.totalRevenue')" width="110" align="right">
           <template #default="{ row }">{{ formatCurrency(row.totalRevenue) }}</template>
         </el-table-column>
-        <el-table-column :label="t('dailyReport.cashRemaining')" min-width="110">
+        <el-table-column :label="t('dailyReport.cashRemaining')" min-width="110" align="right">
           <template #default="{ row }">{{ formatCurrency(row.cashRemaining) }}</template>
         </el-table-column>
       </el-table>
@@ -1110,6 +1192,7 @@ async function handleDownload() {
       width="960px"
       class="history-edit-dialog"
       append-to-body
+      :close-on-click-modal="false"
     >
       <div v-if="historyEditFormLocked" class="no-print report-lock-banner">
         <el-icon><Lock /></el-icon>

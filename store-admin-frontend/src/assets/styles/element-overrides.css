@@ -111,6 +111,34 @@
   font-size: 12px;
 }
 
+/* Fixed (sticky) columns, e.g. the 操作 column: Element Plus gives them
+ * `background: inherit`, which is transparent here (see the row colours
+ * above), so the cells scrolling underneath showed through and the two
+ * overlapped ("操雇用形態"). Give them the colour actually behind the table
+ * — the page (--surface-alt) unless a container sets --table-fixed-bg —
+ * and keep the row hover highlight. */
+.el-table .el-table__header-wrapper tr th.el-table-fixed-column--left,
+.el-table .el-table__header-wrapper tr th.el-table-fixed-column--right,
+.el-table .el-table__body-wrapper tr td.el-table-fixed-column--left,
+.el-table .el-table__body-wrapper tr td.el-table-fixed-column--right,
+.el-table .el-table__footer-wrapper tr td.el-table-fixed-column--left,
+.el-table .el-table__footer-wrapper tr td.el-table-fixed-column--right {
+  background-color: var(--table-fixed-bg, var(--surface-alt));
+}
+
+/* Containers drawn in --surface, so their tables' fixed columns match. */
+.el-dialog,
+.el-drawer {
+  --table-fixed-bg: var(--surface);
+}
+
+.el-table .el-table__body-wrapper tr.hover-row > td.el-table-fixed-column--left,
+.el-table .el-table__body-wrapper tr.hover-row > td.el-table-fixed-column--right,
+.el-table--enable-row-hover .el-table__body-wrapper tr:hover > td.el-table-fixed-column--left,
+.el-table--enable-row-hover .el-table__body-wrapper tr:hover > td.el-table-fixed-column--right {
+  background-color: var(--el-table-row-hover-bg-color);
+}
+
 /* Sidebar navigation, restyled to match the mockup's flat pill nav */
 .sidebar-menu.el-menu {
   --el-menu-bg-color: transparent;
@@ -246,4 +274,10 @@
       linear-gradient(to left, var(--surface) 0, transparent 24px) right center / 24px 100% no-repeat local,
       linear-gradient(to left, rgba(0, 0, 0, 0.08) 0, transparent 10px) right center / 10px 100% no-repeat scroll;
   }
+}
+
+/* Right-aligned table columns hold amounts and counts: equal-width digits
+   keep the places lined up from row to row. */
+.el-table .is-right .cell {
+  font-variant-numeric: tabular-nums;
 }

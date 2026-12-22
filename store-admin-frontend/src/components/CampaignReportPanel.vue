@@ -58,7 +58,7 @@ const yen = (n: number) => `¥${n.toLocaleString('ja-JP')}`
         <h4>{{ t('report.staffStats') }}</h4>
         <el-table :data="report.staffStats" size="small" :empty-text="t('promotions.noRecords')">
           <el-table-column prop="staff" :label="t('promotions.operator')" min-width="110" />
-          <el-table-column prop="count" :label="t('report.count')" width="80" />
+          <el-table-column prop="count" :label="t('report.count')" width="80" align="right" />
           <el-table-column :label="t('report.totalAmount')" width="120">
             <template #default="{ row }">{{ yen(row.totalAmount) }}</template>
           </el-table-column>
@@ -78,7 +78,7 @@ const yen = (n: number) => `¥${n.toLocaleString('ja-JP')}`
         </div>
         <el-table :data="report.draws.byPrize" size="small" class="mt">
           <el-table-column prop="prize" :label="t('promotions.prizeResult')" min-width="150" />
-          <el-table-column prop="count" :label="t('report.count')" width="80" />
+          <el-table-column prop="count" :label="t('report.count')" width="80" align="right" />
         </el-table>
       </section>
 

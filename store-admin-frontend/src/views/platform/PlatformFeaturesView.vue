@@ -250,7 +250,7 @@ async function handleSubmitAccount() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       if (msg.includes('account-exists')) ElMessage.warning(t('settings.accountExists'))
-      else if (err instanceof ApiError) ElMessage.error(err.messages().join(' ') || t('common.saveFailed'))
+      else if (err instanceof ApiError) ElMessage.error(err.displayMessages().join(' ') || t('common.saveFailed'))
       else ElMessage.error(t('common.saveFailed'))
     } finally {
       accountSubmitting.value = false
@@ -291,7 +291,7 @@ async function handleResetPassword(user: PlatformUser) {
     await resetPlatformUserPassword(user.id, value.trim())
     ElMessage.success(t('settings.passwordResetSuccess'))
   } catch (err) {
-    ElMessage.error(err instanceof ApiError ? err.messages().join(' ') || t('common.unexpectedError') : t('common.unexpectedError'))
+    ElMessage.error(err instanceof ApiError ? err.displayMessages().join(' ') || t('common.unexpectedError') : t('common.unexpectedError'))
   }
 }
 
@@ -375,6 +375,7 @@ async function handleDeleteBranch(org: PlatformOrg, branch: PlatformBranch) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : ''
     if (msg.includes('branch-has-accounts')) ElMessage.warning(t('settings.deleteBranchHasAccounts'))
+    else if (msg.includes('branch-has-data')) ElMessage.warning(t('settings.deleteBranchHasData'))
     // otherwise: cancelled
   }
 }
@@ -435,7 +436,7 @@ async function handleSubmitNewOrg() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       if (msg.includes('admin-account-already-exists')) ElMessage.warning(t('settings.accountExists'))
-      else if (err instanceof ApiError) ElMessage.error(err.messages().join(' ') || t('common.saveFailed'))
+      else if (err instanceof ApiError) ElMessage.error(err.displayMessages().join(' ') || t('common.saveFailed'))
       else ElMessage.error(t('common.saveFailed'))
     } finally {
       newOrgSubmitting.value = false
@@ -543,7 +544,7 @@ onMounted(load)
       </div>
     </div>
 
-    <el-dialog v-model="newOrgDialogVisible" :title="t('platformFeatures.newOrg')" width="480px">
+    <el-dialog @closed="newOrgFormRef?.clearValidate()" v-model="newOrgDialogVisible" :close-on-click-modal="false" :title="t('platformFeatures.newOrg')" width="480px">
       <el-form ref="newOrgFormRef" :model="newOrgForm" :rules="newOrgRules" label-position="top">
         <el-form-item :label="t('settings.brandNameZh')" prop="nameZh">
           <el-input v-model="newOrgForm.nameZh" />
@@ -581,7 +582,7 @@ onMounted(load)
       </template>
     </el-dialog>
 
-    <el-dialog v-model="branchDialogVisible" :title="branchEditingId ? t('settings.editBranch') : t('settings.addBranch')" width="420px">
+    <el-dialog @closed="branchFormRef?.clearValidate()" v-model="branchDialogVisible" :close-on-click-modal="false" :title="branchEditingId ? t('settings.editBranch') : t('settings.addBranch')" width="420px">
       <el-form ref="branchFormRef" :model="branchForm" :rules="branchRules" label-position="top">
         <el-form-item :label="t(branchEditingId ? 'settings.branchNameZh' : 'platformFeatures.newBranchNameZh')" prop="nameZh">
           <el-input v-model="branchForm.nameZh" />
@@ -599,7 +600,7 @@ onMounted(load)
       </template>
     </el-dialog>
 
-    <el-dialog v-model="accountDialogVisible" :title="accountEditingId ? t('settings.editAccount') : t('settings.addAccount')" width="420px">
+    <el-dialog @closed="accountFormRef?.clearValidate()" v-model="accountDialogVisible" :close-on-click-modal="false" :title="accountEditingId ? t('settings.editAccount') : t('settings.addAccount')" width="420px">
       <el-form ref="accountFormRef" :model="accountForm" :rules="accountRules" label-position="top">
         <el-form-item :label="t('settings.accountName')" prop="account">
           <el-input v-model="accountForm.account" :disabled="!!accountEditingId" />

@@ -5,7 +5,7 @@
 // server and API are on different ports, the X-Guest-Token header holding
 // the same card_token.
 
-import { API_BASE, ApiError } from './http'
+import { API_BASE, ApiError, acceptLanguageHeader } from './http'
 
 const GUEST_TOKEN_KEY = 'pc_guest_token'
 
@@ -37,6 +37,7 @@ async function guestRequest<T>(path: string, options: RequestInit = {}): Promise
   const token = getGuestToken()
   const headers: Record<string, string> = {
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    'Accept-Language': acceptLanguageHeader(),
     ...(options.headers as Record<string, string>),
   }
   if (token) headers['X-Guest-Token'] = token

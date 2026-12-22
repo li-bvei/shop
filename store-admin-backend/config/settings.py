@@ -64,6 +64,9 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+    # Built-in validation messages (DRF "A valid integer is required." etc.)
+    # in the language the screen is in: the frontend sends Accept-Language.
+    'django.middleware.locale.LocaleMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -144,6 +147,14 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 
 LANGUAGE_CODE = 'en-us'
+# The two screen languages, plus English for requests that name neither
+# (tests, scripts, API clients) — those keep exactly the old messages.
+# Our own error codes ('store-token-invalid', ...) are never translated.
+LANGUAGES = [
+    ('en', 'English'),
+    ('ja', '日本語'),
+    ('zh-hans', '简体中文'),
+]
 TIME_ZONE = 'Asia/Tokyo'
 USE_I18N = True
 USE_TZ = True

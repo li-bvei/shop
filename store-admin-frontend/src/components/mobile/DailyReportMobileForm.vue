@@ -23,8 +23,10 @@ import {
   type ExpenseSuggestion, type PaymentMethodDef,
 } from '@/api/masterData'
 import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
+import { personInChargeChoices, staffDisplayName } from '@/utils/staffNames'
 import { fetchCashRegisterDefaults, updateCashRegisterDefaults, type CashRegisterDefaults } from '@/api/cashRegisterDefaults'
 import { formatCurrency, formatNumber, formatSignedCurrency } from '@/utils/format'
+import { apiErrorText } from '@/api/http'
 
 /**
  * The phone version of DailyReportForm: same `DailyReportFormData` object,
@@ -40,6 +42,8 @@ const props = defineProps<{
   previousDay?: PreviousCashDay | null
   readonly?: boolean
   saving?: boolean
+  /** The report is still loading — saving now would save the wrong day. */
+  loading?: boolean
   allowCashRegisterDefaultEdits?: boolean
 }>()
 const emit = defineEmits<{ save: []; history: [] }>()
@@ -60,7 +64,7 @@ const paymentMethods = ref<PaymentMethodDef[]>([])
 const topSuggestions = ref<ExpenseSuggestion[]>([])
 const cashDefaults = ref<CashRegisterDefaults>({ denominationDefaults: {}, expectedTotal: CASH_REGISTER_EXPECTED_TOTAL })
 
-const hallStaff = computed(() => staffList.value.filter((s) => s.workArea === 'hall'))
+const hallStaff = computed(() => personInChargeChoices(staffList.value, data.value.personInCharge))
 const visibleMethods = computed(() => visiblePaymentMethodsFor(paymentMethods.value, data.value.paymentAmounts))
 const derived = computed(() => computeDerived(data.value, paymentMethods.value))
 const cashStatus = computed(() => computeCashRegisterStatus(
@@ -80,7 +84,7 @@ function methodLabel(method: PaymentMethodDef) {
 async function loadReferenceData() {
   const [methods, staff, suggestions, defaults] = await Promise.all([
     fetchPaymentMethods(props.branchId),
-    fetchStaffByBranch(props.branchId),
+    fetchStaffByBranch(props.branchId, { includeInactive: true }),
     fetchExpenseSuggestions(props.branchId),
     fetchCashRegisterDefaults(props.branchId),
   ])
@@ -104,22 +108,28 @@ const editingMethods = ref(false)
 
 async function renameMethod(method: PaymentMethodDef) {
   try {
-    const { value } = await ElMessageBox.prompt(t('dailyReport.addPaymentMethodPlaceholder'), t('dailyReport.renamePaymentMethod'), {
+    const { value } = await ElMessageBox.prompt(t('dailyReport.renamePaymentMethodHint'), t('dailyReport.renamePaymentMethod'), {
       inputValue: methodLabel(method), confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel'),
       inputValidator: (v: string) => !!v?.trim(),
     })
     await renamePaymentMethod(method.id, value.trim())
     await refreshPaymentMethods()
-  } catch { /* cancelled */ }
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  }
 }
 async function removeMethod(method: PaymentMethodDef) {
   try {
-    await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm'), t('common.confirm'), {
-      type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel'),
+    await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm', { name: methodLabel(method) }), t('common.confirm'), {
+      type: 'warning', confirmButtonText: t('common.delete'), confirmButtonClass: 'el-button--danger',
+      cancelButtonText: t('common.cancel'),
     })
     await deletePaymentMethod(method.id)
     await refreshPaymentMethods()
-  } catch { /* cancelled */ }
+  } catch (err) {
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.deleteFailed'))
+  }
 }
 async function addMethod() {
   try {
@@ -207,7 +217,7 @@ function applyQuickSuggestion(s: ExpenseSuggestion) {
         <label class="dmf-label" for="dmf-person">{{ t('dailyReport.personInCharge') }}</label>
         <select id="dmf-person" v-model="data.personInCharge" class="dmf-select" :disabled="readonly">
           <option value="">{{ t('dailyReport.personInChargePlaceholder') }}</option>
-          <option v-for="s in hallStaff" :key="s.id" :value="s.id">{{ s.name }}</option>
+          <option v-for="s in hallStaff" :key="s.id" :value="s.id">{{ staffDisplayName(hallStaff, s.id, t('staff.statusInactive')) }}</option>
         </select>
       </div>
       <MobileNumberInput v-model="data.totalRevenue" :label="t('dailyReport.totalRevenue')" prefix="¥" :disabled="readonly" />
@@ -347,7 +357,7 @@ function applyQuickSuggestion(s: ExpenseSuggestion) {
     <div class="dmf-bar no-print">
       <button type="button" class="dmf-btn dmf-btn-ghost dmf-bar-btn" :disabled="step === 0" @click="goTo(step - 1)">{{ t('dailyReport.mPrev') }}</button>
       <button type="button" class="dmf-btn dmf-btn-ghost dmf-bar-btn" :disabled="step === STEPS.length - 1" @click="goTo(step + 1)">{{ t('dailyReport.mNext') }}</button>
-      <button type="button" class="dmf-btn dmf-btn-primary dmf-bar-save" :disabled="readonly || saving || savingSettings" @click="onSave">
+      <button type="button" class="dmf-btn dmf-btn-primary dmf-bar-save" :disabled="readonly || saving || loading || savingSettings" @click="onSave">
         {{ saving ? t('dailyReport.mSaving') : t('dailyReport.submit') }}
       </button>
     </div>

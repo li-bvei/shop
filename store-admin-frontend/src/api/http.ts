@@ -1,3 +1,5 @@
+import i18n from '@/i18n'
+
 const configuredApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '')
 // Localhost fallback exists only in Vite development mode. Production uses
 // the deployment-provided value, or a same-origin /api path as the safe
@@ -33,9 +35,21 @@ export function setTokens(access: string, refresh: string) {
   localStorage.setItem(REFRESH_KEY, refresh)
 }
 
-function storeRefreshedAccess(access: string) {
-  ;(tabHasOwnSession() ? sessionStorage : localStorage).setItem(ACCESS_KEY, access)
+function storeRefreshedTokens(access: string, refresh?: string) {
+  const store = tabHasOwnSession() ? sessionStorage : localStorage
+  store.setItem(ACCESS_KEY, access)
+  // ROTATE_REFRESH_TOKENS is on server-side: keep the new refresh token, or
+  // every session hard-expires 7 days after the original login.
+  if (refresh) store.setItem(REFRESH_KEY, refresh)
 }
+
+/** Fired on window when a stored session can no longer be refreshed
+ * (expired / account disabled / tenant suspended). router/index.ts handles
+ * it by resetting the auth store and going to /login. */
+export const SESSION_EXPIRED_EVENT = 'sa:session-expired'
+/** Fired when the backend answers 403 `feature-disabled` — the platform
+ * switched a module off mid-session. detail = the feature key. */
+export const FEATURE_DISABLED_EVENT = 'sa:feature-disabled'
 
 export function clearTokens() {
   sessionStorage.removeItem(ACCESS_KEY)
@@ -57,7 +71,9 @@ export class ApiError extends Error {
     this.body = body
   }
 
-  /** Flattens either DRF error shape into a plain list of message strings. */
+  /** Flattens either DRF error shape into a plain list of message strings.
+   * These are the raw server strings (error codes stay codes) — for
+   * matching. To show them to a person, use displayMessages(). */
   messages(): string[] {
     if (Array.isArray(this.body)) return this.body.map(String)
     if (this.body && typeof this.body === 'object') {
@@ -67,6 +83,39 @@ export class ApiError extends Error {
     }
     return []
   }
+
+  /** messages() made readable: our backend's error codes
+   * ('ends-before-starts', 'face_yen-must-be-int', ...) become the screen
+   * language's text; anything else (Django/DRF messages, already in the
+   * screen language via Accept-Language) is passed through. */
+  displayMessages(): string[] {
+    return [...new Set(this.messages().map(translateErrorCode))]
+  }
+}
+
+/** One error code → its translation, or the text unchanged. */
+export function translateErrorCode(message: string): string {
+  const { t, te } = i18n.global
+  for (const key of [`apiErrors.${message}`, `scheduling.conflicts.${message}`]) {
+    if (te(key)) return t(key)
+  }
+  // Generated per field: '<field>-must-be-int' / '<field>-must-be-non-negative'.
+  if (/^[a-z_]+-must-be-int$/.test(message)) return t('apiErrors.must-be-int')
+  if (/^[a-z_]+-must-be-non-negative$/.test(message)) return t('apiErrors.must-be-non-negative')
+  return message
+}
+
+/** What to show for a failed request: the server's reasons (translated),
+ * or the given fallback text when there are none (network failure, 500). */
+export function apiErrorText(err: unknown, fallbackKey = 'common.unexpectedError'): string {
+  const reasons = err instanceof ApiError ? err.displayMessages() : []
+  return reasons.length ? reasons.join(' / ') : i18n.global.t(fallbackKey)
+}
+
+/** The language validation messages should come back in (see the backend's
+ * LocaleMiddleware): the screen's, not the browser's. */
+export function acceptLanguageHeader(): string {
+  return i18n.global.locale.value === 'ja' ? 'ja' : 'zh-hans'
 }
 
 // Concurrent 401s during a burst of requests should trigger exactly one
@@ -85,7 +134,7 @@ async function tryRefresh(): Promise<boolean> {
       .then(async (res) => {
         if (!res.ok) return false
         const data = await res.json()
-        storeRefreshedAccess(data.access)
+        storeRefreshedTokens(data.access, data.refresh)
         return true
       })
       .catch(() => false)
@@ -100,6 +149,7 @@ async function request<T>(path: string, options: RequestInit = {}, allowRetry = 
   const token = getAccessToken()
   const headers: Record<string, string> = {
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    'Accept-Language': acceptLanguageHeader(),
     ...(options.headers as Record<string, string>),
   }
   if (token) headers.Authorization = `Bearer ${token}`
@@ -107,13 +157,20 @@ async function request<T>(path: string, options: RequestInit = {}, allowRetry = 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers })
 
   if (res.status === 401 && allowRetry) {
+    const hadSession = !!getRefreshToken()
     const refreshed = await tryRefresh()
     if (refreshed) return request<T>(path, options, false)
     clearTokens()
+    if (hadSession) window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT))
   }
 
   if (!res.ok) {
     const body: unknown = await res.json().catch(() => ({}))
+    if (res.status === 403 && (body as { detail?: unknown })?.detail === 'feature-disabled') {
+      window.dispatchEvent(
+        new CustomEvent(FEATURE_DISABLED_EVENT, { detail: (body as { feature?: string }).feature ?? '' }),
+      )
+    }
     throw new ApiError(res.status, body)
   }
   if (res.status === 204) return undefined as T

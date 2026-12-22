@@ -16,6 +16,16 @@ import i18n from './i18n'
 import { usePreferenceStore } from './stores/preference'
 import { useAuthStore } from './stores/auth'
 
+// 开发模式专用：控制台“自动登录并打开”通过网址 #dev_login= 交接令牌（生产构建不包含）
+if (import.meta.env.DEV && location.hash.startsWith('#dev_login=')) {
+  try {
+    const t = JSON.parse(decodeURIComponent(location.hash.slice('#dev_login='.length)))
+    sessionStorage.setItem('sa_access_token', t.access)
+    sessionStorage.setItem('sa_refresh_token', t.refresh)
+  } catch { /* ignore */ }
+  history.replaceState(null, '', location.pathname + location.search)
+}
+
 const app = createApp(App)
 
 app.use(createPinia())
@@ -54,6 +64,18 @@ window.addEventListener(
   { capture: true, passive: true },
 )
 
+// An <el-form> renders a real <form>; one with a single text field gets
+// the browser's implicit submission on Enter, which reloaded the whole page
+// (dialog, drawer and anything typed gone). Nothing in this SPA ever wants
+// a native form submission — `@submit.prevent` handlers still run.
+document.addEventListener(
+  'submit',
+  (event) => {
+    if (event.target instanceof HTMLFormElement && event.target.classList.contains('el-form')) event.preventDefault()
+  },
+  { capture: true },
+)
+
 app.config.errorHandler = (err) => reportUnexpectedError(err)
 // Vue's own scheduler routes most render/effect errors through errorHandler
 // above, but a rejected promise outside any Vue-tracked async context (e.g.
@@ -72,3 +94,6 @@ Promise.all([auth.restoreSession(), preference.init()]).finally(() => {
   app.use(router)
   app.mount('#app')
 })
+
+// 开发模式：路由就绪后再清一次网址里的 #dev_login（路由会在加载时读走 hash）
+if (import.meta.env.DEV) router.isReady().then(() => { if (location.hash.startsWith('#dev_login=')) history.replaceState(null, '', location.pathname + location.search) })

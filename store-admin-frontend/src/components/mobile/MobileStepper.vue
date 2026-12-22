@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
 import { Minus, Plus } from '@element-plus/icons-vue'
+import { digitsOnly } from '@/utils/numericInput'
 
 /** − / number / + for counting things (cash-register notes and coins):
  * 52px buttons, so the common "one more" is a thumb tap, and the number is
@@ -12,7 +13,9 @@ const id = useId()
 const current = computed(() => model.value ?? 0)
 function set(next: number) { model.value = Math.max(0, Math.floor(next)) }
 function onInput(event: Event) {
-  const digits = (event.target as HTMLInputElement).value.replace(/[^\d]/g, '')
+  const input = event.target as HTMLInputElement
+  const digits = digitsOnly(input.value.split(/[.．]/)[0] ?? '')
+  if (input.value !== digits) input.value = digits
   model.value = digits === '' ? null : Number(digits)
 }
 </script>

@@ -24,6 +24,20 @@ const routeTitleKeys: Record<string, string> = {
   settings: 'settings.pageTitle',
   'platform-overview': 'platformOverview.title',
   'platform-manage': 'platformFeatures.title',
+  // Same wording as the sidebar entry the page was opened from. Without an
+  // entry here a page showed the dashboard's greeting as its title.
+  'monthly-analysis': 'nav.monthlyAnalysis',
+  scheduling: 'nav.scheduling',
+  attendance: 'nav.attendance',
+  wages: 'nav.wages',
+  demo: 'nav.demo',
+  guide: 'nav.guide',
+  'my-availability': 'nav.myAvailability',
+  'my-shifts': 'nav.myShifts',
+  'my-attendance': 'nav.myAttendance',
+  'my-wages': 'nav.myWages',
+  'my-password': 'nav.myPassword',
+  'feature-unavailable': 'featureUnavailable.title',
 }
 
 // Hour buckets, not a fixed string — this used to say "おはようございます"

@@ -24,7 +24,7 @@ retuned without touching the aggregation logic itself.
 from collections import defaultdict
 from datetime import date as date_cls
 from datetime import timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from dailyreports.models import DailyReport, DailyReportHistory
 from paymentmethods.models import PaymentMethodDef
@@ -130,25 +130,26 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
     # dedicated 工资 feature (removed here at the user's request).
     tentative_operating_gap = revenue - purchasing_total - expense_total
 
-    reports_by_date = {r.date: _d(r.total_revenue) for r in reports}
-    customers_by_date = {r.date: (r.total_customers or 0) for r in reports}
-    days_with_reports = len(reports)
-    daily_average_revenue = (revenue / days_with_reports) if days_with_reports else Decimal('0')
+    reports_by_date, customers_by_date = _totals_by_date(reports)
+    days_with_reports = len(reports_by_date)
+    daily_average_revenue = _whole_yen(revenue / days_with_reports) if days_with_reports else Decimal('0')
 
     highest_day = max(reports_by_date.items(), key=lambda kv: kv[1]) if reports_by_date else None
     lowest_day = min(reports_by_date.items(), key=lambda kv: kv[1]) if reports_by_date else None
 
+    purchasing_by_date = defaultdict(Decimal)
+    for p in purchases_qs:
+        purchasing_by_date[p.date] += _d(p.amount)
+    # One point per day (all branches added together), not one per report.
     daily_trend = [
         {
-            'date': r.date.isoformat(),
-            'revenue': str(_d(r.total_revenue)),
-            'customers': r.total_customers,
-            'avgSpend': str(round_avg(_d(r.total_revenue), r.total_customers)),
-            'purchasing': str(sum(
-                (_d(p.amount) for p in purchases_qs if p.date == r.date), Decimal('0'),
-            )),
+            'date': d.isoformat(),
+            'revenue': str(day_revenue),
+            'customers': customers_by_date[d],
+            'avgSpend': str(round_avg(day_revenue, customers_by_date[d])),
+            'purchasing': str(purchasing_by_date.get(d, Decimal('0'))),
         }
-        for r in reports
+        for d, day_revenue in reports_by_date.items()
     ]
 
     payment_breakdown = _payment_method_breakdown(reports)
@@ -178,8 +179,10 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
     ]
 
     history_counts = defaultdict(int)
+    history_counts_by_branch_date = defaultdict(int)
     for h in DailyReportHistory.objects.filter(branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end):
         history_counts[h.date] += 1
+        history_counts_by_branch_date[(h.branch_id, h.date)] += 1
 
     daily_detail = [
         {
@@ -188,7 +191,8 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
             'revenue': str(_d(r.total_revenue)),
             'customers': r.total_customers,
             'avgSpend': str(round_avg(_d(r.total_revenue), r.total_customers)),
-            'editCount': history_counts.get(r.date, 0),
+            # That branch's edits of that day, not every branch's combined.
+            'editCount': history_counts_by_branch_date.get((r.branch_id, r.date), 0),
         }
         for r in reports
     ]
@@ -228,6 +232,28 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
         history_counts, revenue, purchasing_total, payment_method_names,
     )
     return result
+
+
+def _totals_by_date(reports):
+    """Revenue and customers per calendar day, summed over every branch in
+    the report list. Keyed by date alone, one report per branch per day used
+    to overwrite the others — with all branches selected the weekday
+    averages, best/worst day and trend showed one arbitrary branch, while
+    "days with reports" counted each branch's day separately (90 for three
+    branches in a month). Customers stay None for a day nobody entered them."""
+    revenue_by_date = {}
+    customers_by_date = {}
+    for r in reports:
+        revenue_by_date[r.date] = revenue_by_date.get(r.date, Decimal('0')) + _d(r.total_revenue)
+        if r.total_customers is not None:
+            customers_by_date[r.date] = (customers_by_date.get(r.date) or 0) + r.total_customers
+        else:
+            customers_by_date.setdefault(r.date, None)
+    return revenue_by_date, customers_by_date
+
+
+def _whole_yen(value):
+    return value.quantize(Decimal('1'), rounding=ROUND_HALF_UP)
 
 
 def round_avg(revenue, customers):
@@ -275,9 +301,9 @@ def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh
     expense_total = _expense_total(reports)
     tentative_operating_gap = revenue - purchasing_total - expense_total
 
-    reports_by_date = {r.date: _d(r.total_revenue) for r in reports}
-    days_with_reports = len(reports)
-    daily_average_revenue = (revenue / days_with_reports) if days_with_reports else Decimal('0')
+    reports_by_date, _ = _totals_by_date(reports)
+    days_with_reports = len(reports_by_date)
+    daily_average_revenue = _whole_yen(revenue / days_with_reports) if days_with_reports else Decimal('0')
 
     highest_day = max(reports_by_date.items(), key=lambda kv: kv[1]) if reports_by_date else None
     lowest_day = min(reports_by_date.items(), key=lambda kv: kv[1]) if reports_by_date else None
@@ -401,7 +427,10 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
                     payment_method_names=None):
     """Deterministic, rule-based findings only — no external AI. Each
     finding carries the rule name, the threshold used, and the actual
-    value, so every claim is independently checkable."""
+    value, so every claim is independently checkable. `params` holds the
+    pieces of the sentence so the frontend can word it in the viewer's
+    current language (`monthlyAnalysis.insightRules*`); `message` is the
+    Chinese wording, kept for older clients."""
     insights = []
 
     if summary['revenueDeltaPct'] is not None:
@@ -409,6 +438,8 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'revenue_mom_change', 'severity': 'info',
             'message': f"本月营业额较上月{'增长' if summary['revenueDeltaPct'] >= 0 else '下降'}{abs(summary['revenueDeltaPct'])}%",
             'threshold': None, 'value': summary['revenueDeltaPct'],
+            'params': {'variant': 'up' if summary['revenueDeltaPct'] >= 0 else 'down',
+                       'pct': abs(summary['revenueDeltaPct'])},
         })
         if summary['customersDeltaPct'] is not None and summary['avgSpendDeltaPct'] is not None:
             closer_to_customers = abs(summary['customersDeltaPct'] - summary['revenueDeltaPct']) <= \
@@ -417,6 +448,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
                 'rule': 'revenue_change_driver', 'severity': 'info',
                 'message': f"营业额变化更接近{'客数' if closer_to_customers else '客单价'}的变化幅度",
                 'threshold': None, 'value': None,
+                'params': {'variant': 'customers' if closer_to_customers else 'avgSpend'},
             })
 
     if len(reports_by_date) < MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS:
@@ -424,6 +456,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'insufficient_sample', 'severity': 'info',
             'message': f'本月有日报天数不足{MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS}天，数据不足，暂不判断趋势类异常',
             'threshold': MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS, 'value': len(reports_by_date),
+            'params': {'days': MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS},
         })
     else:
         values = list(reports_by_date.values())
@@ -436,6 +469,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
                         'rule': 'revenue_deviation_from_monthly_average', 'severity': 'notice',
                         'message': f"{d.isoformat()} 营业额与本月日均相比差异较大，建议确认",
                         'threshold': float(ANOMALY_DEVIATION_THRESHOLD_PCT), 'value': round(float(deviation_pct), 1),
+                        'params': {'date': d.isoformat()},
                     })
 
     if summary['highestRevenueDay']:
@@ -443,12 +477,14 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'highest_revenue_day', 'severity': 'info',
             'message': f"本月营业额最高日为 {summary['highestRevenueDay']['date']}（¥{summary['highestRevenueDay']['revenue']}）",
             'threshold': None, 'value': None,
+            'params': {'date': summary['highestRevenueDay']['date'], 'amount': summary['highestRevenueDay']['revenue']},
         })
     if summary['lowestRevenueDay']:
         insights.append({
             'rule': 'lowest_revenue_day', 'severity': 'info',
             'message': f"本月营业额最低日为 {summary['lowestRevenueDay']['date']}（¥{summary['lowestRevenueDay']['revenue']}）",
             'threshold': None, 'value': None,
+            'params': {'date': summary['lowestRevenueDay']['date'], 'amount': summary['lowestRevenueDay']['revenue']},
         })
 
     weekday_rows = [r for r in summary['weekdayAverages'] if r['averageRevenue'] is not None]
@@ -459,6 +495,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'best_worst_weekday', 'severity': 'info',
             'message': f"平均营业额最高的星期为{best['nameZh']}，最低为{worst['nameZh']}",
             'threshold': None, 'value': None,
+            'params': {'bestWeekday': best['weekday'], 'worstWeekday': worst['weekday']},
         })
 
     if revenue > 0:
@@ -467,6 +504,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'purchasing_to_revenue_ratio', 'severity': 'info',
             'message': f'本月进货额占营业额约{purchasing_ratio}%',
             'threshold': None, 'value': purchasing_ratio,
+            'params': {'pct': purchasing_ratio},
         })
 
     if branch_comparison:
@@ -477,6 +515,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
                 'rule': 'top_branch_by_revenue', 'severity': 'info',
                 'message': f"本月营业额最高的分店为 {top['branchName']}",
                 'threshold': None, 'value': None,
+                'params': {'branchId': top['branchId'], 'branchName': top['branchName']},
             })
         with_delta = [r for r in branch_comparison if r['deltaPct'] is not None]
         if with_delta:
@@ -485,6 +524,8 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
                 'rule': 'branch_with_largest_change', 'severity': 'info',
                 'message': f"环比变化最大的分店为 {biggest_change['branchName']}（{biggest_change['deltaPct']}%）",
                 'threshold': None, 'value': biggest_change['deltaPct'],
+                'params': {'branchId': biggest_change['branchId'], 'branchName': biggest_change['branchName'],
+                           'pct': biggest_change['deltaPct']},
             })
 
     if payment_breakdown:
@@ -494,6 +535,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'top_payment_method', 'severity': 'info',
             'message': f"占比最高的支付方式为 {method_name}",
             'threshold': None, 'value': None,
+            'params': {'paymentMethodId': str(top_method[0]), 'paymentMethodName': method_name},
         })
 
     if supplier_ranking:
@@ -501,6 +543,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'top_supplier_by_purchasing', 'severity': 'info',
             'message': f"本月进货额最高的供应商为 {supplier_ranking[0]['supplierName']}",
             'threshold': None, 'value': None,
+            'params': {'supplierName': supplier_ranking[0]['supplierName']},
         })
 
     heavy_edits = [(d, c) for d, c in history_counts.items() if c >= HISTORY_HEAVY_EDIT_THRESHOLD]
@@ -509,6 +552,7 @@ def build_insights(summary, reports_by_date, customers_by_date, branch_compariso
             'rule': 'daily_report_heavily_edited', 'severity': 'notice',
             'message': f"{d.isoformat()} 的日报当日修改了 {c} 次，建议确认",
             'threshold': HISTORY_HEAVY_EDIT_THRESHOLD, 'value': c,
+            'params': {'date': d.isoformat(), 'count': c},
         })
 
     return insights
@@ -526,6 +570,8 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
             'rule': 'revenue_yoy_change', 'severity': 'info',
             'message': f"本年营业额较去年同期{'增长' if summary['revenueDeltaPct'] >= 0 else '下降'}{abs(summary['revenueDeltaPct'])}%",
             'threshold': None, 'value': summary['revenueDeltaPct'],
+            'params': {'variant': 'up' if summary['revenueDeltaPct'] >= 0 else 'down',
+                       'pct': abs(summary['revenueDeltaPct'])},
         })
 
     months_with_revenue = [m for m in summary['monthlyTrend'] if Decimal(m['revenue']) > 0]
@@ -536,6 +582,8 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
             'rule': 'best_worst_month', 'severity': 'info',
             'message': f"本年营业额最高月为 {best['month']}（¥{best['revenue']}），最低月为 {worst['month']}（¥{worst['revenue']}）",
             'threshold': None, 'value': None,
+            'params': {'best': best['month'], 'bestAmount': best['revenue'],
+                       'worst': worst['month'], 'worstAmount': worst['revenue']},
         })
 
     if revenue > 0:
@@ -544,6 +592,7 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
             'rule': 'purchasing_to_revenue_ratio', 'severity': 'info',
             'message': f'本年进货额占营业额约{purchasing_ratio}%',
             'threshold': None, 'value': purchasing_ratio,
+            'params': {'pct': purchasing_ratio},
         })
 
     if branch_comparison:
@@ -554,6 +603,7 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
                 'rule': 'top_branch_by_revenue', 'severity': 'info',
                 'message': f"本年营业额最高的分店为 {top['branchName']}",
                 'threshold': None, 'value': None,
+                'params': {'branchId': top['branchId'], 'branchName': top['branchName']},
             })
         with_delta = [r for r in branch_comparison if r['deltaPct'] is not None]
         if with_delta:
@@ -562,6 +612,8 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
                 'rule': 'branch_with_largest_change', 'severity': 'info',
                 'message': f"同比变化最大的分店为 {biggest_change['branchName']}（{biggest_change['deltaPct']}%）",
                 'threshold': None, 'value': biggest_change['deltaPct'],
+                'params': {'branchId': biggest_change['branchId'], 'branchName': biggest_change['branchName'],
+                           'pct': biggest_change['deltaPct']},
             })
 
     if payment_breakdown:
@@ -571,6 +623,7 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
             'rule': 'top_payment_method', 'severity': 'info',
             'message': f"占比最高的支付方式为 {method_name}",
             'threshold': None, 'value': None,
+            'params': {'paymentMethodId': str(top_method[0]), 'paymentMethodName': method_name},
         })
 
     if supplier_ranking:
@@ -578,6 +631,7 @@ def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplie
             'rule': 'top_supplier_by_purchasing', 'severity': 'info',
             'message': f"本年进货额最高的供应商为 {supplier_ranking[0]['supplierName']}",
             'threshold': None, 'value': None,
+            'params': {'supplierName': supplier_ranking[0]['supplierName']},
         })
 
     return insights

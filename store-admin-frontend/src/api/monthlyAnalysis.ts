@@ -47,9 +47,14 @@ export type InsightSeverity = 'info' | 'notice'
 export interface Insight {
   rule: string
   severity: InsightSeverity
+  /** Chinese wording from the server — shown only when the rule has no
+   * translation here (see MonthlyAnalysisView's insightText). */
   message: string
   threshold: number | null
   value: number | null
+  /** The pieces of the sentence (dates, amounts, ids), so it can be worded
+   * in the viewer's language. Absent from older servers. */
+  params?: Record<string, string | number>
 }
 
 export interface MonthlyAnalysis {

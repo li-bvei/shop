@@ -13,6 +13,7 @@
     "test:print-scale": "node --experimental-strip-types --test tests/printScale.test.ts",
     "test:money": "node --experimental-strip-types --test tests/money.test.ts",
     "test:shift-time": "node --experimental-strip-types --test tests/shiftTime.test.ts",
+    "test:numeric-input": "node --experimental-strip-types --test tests/numericInput.test.ts",
     "lint": "run-s \"lint:*\"",
     "lint:oxlint": "oxlint . --fix",
     "lint:eslint": "eslint . --fix --cache",

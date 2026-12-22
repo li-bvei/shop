@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { fetchUserPreference, saveUserPreference, type AppTheme } from '@/api/userSettings'
 import { getAccessToken } from '@/api/http'
-import i18n, { type AppLocale } from '@/i18n'
+import i18n, { rememberLocale, type AppLocale } from '@/i18n'
 
 function applyTheme(theme: AppTheme) {
   document.documentElement.setAttribute('data-theme', theme)
@@ -9,11 +9,14 @@ function applyTheme(theme: AppTheme) {
 
 function applyLocale(locale: AppLocale) {
   i18n.global.locale.value = locale
+  rememberLocale(locale)
 }
 
 export const usePreferenceStore = defineStore('preference', {
   state: () => ({
-    locale: 'zh' as AppLocale,
+    // Until an account's preference is loaded: this device's last language
+    // (or the browser's), see i18n/index.ts.
+    locale: i18n.global.locale.value as AppLocale,
     theme: 'light' as AppTheme,
     ready: false,
   }),
@@ -36,10 +39,13 @@ export const usePreferenceStore = defineStore('preference', {
       applyTheme(this.theme)
       this.ready = true
     },
-    async setLocale(locale: AppLocale) {
+    /** `persist: false` is for the login page: nobody is signed in there
+     * yet (or the token belongs to another tab's account), so the choice
+     * only sticks on this device until the account's own preference loads. */
+    async setLocale(locale: AppLocale, persist = true) {
       this.locale = locale
       applyLocale(locale)
-      await saveUserPreference({ locale: this.locale, theme: this.theme })
+      if (persist) await saveUserPreference({ locale: this.locale, theme: this.theme })
     },
     async setTheme(theme: AppTheme) {
       this.theme = theme

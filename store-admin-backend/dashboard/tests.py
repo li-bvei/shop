@@ -263,7 +263,9 @@ class BranchNameInInsightsTests(ApiTestCase):
         DailyReport.objects.create(branch=self.branch_a, date=date(2026, 1, 5), total_revenue=1000, total_customers=10)
         self.login_as(self.admin)
         resp = self.client.get('/api/dashboard/monthly-analysis/?month=2026-01')
-        blob = str(resp.data['insights'])
+        # The sentences only — `params` carries the id on purpose, for the
+        # frontend to look the name up in the current language.
+        blob = str([i['message'] for i in resp.data['insights']])
         self.assertIn('测试分店A', blob)
         self.assertNotIn(self.branch_a.id, blob)
 
@@ -280,6 +282,46 @@ class BranchNameInInsightsTests(ApiTestCase):
         DailyReport.objects.create(branch=self.branch_a, date=date(2026, 1, 5), total_revenue=1000, total_customers=10)
         self.login_as(self.admin)
         resp = self.client.get('/api/dashboard/yearly-analysis/?year=2026')
-        blob = str(resp.data['insights'])
+        blob = str([i['message'] for i in resp.data['insights']])
         self.assertIn('测试分店A', blob)
         self.assertNotIn(self.branch_a.id, blob)
+
+
+class InsightParamsTests(ApiTestCase):
+    """Every insight carries `params` — the frontend words the sentence in
+    the viewer's current language from them (the `message` is Chinese only)."""
+
+    def test_monthly_and_yearly_insights_all_have_params(self):
+        for d, amount in [(date(2026, 1, 5), 1000), (date(2026, 1, 6), 3000)]:
+            DailyReport.objects.create(branch=self.branch_a, date=d, total_revenue=amount, total_customers=10)
+        self.login_as(self.admin)
+        monthly = self.client.get('/api/dashboard/monthly-analysis/?month=2026-01').data['insights']
+        yearly = self.client.get('/api/dashboard/yearly-analysis/?year=2026').data['insights']
+        self.assertTrue(monthly and yearly)
+        for insight in monthly + yearly:
+            self.assertIsInstance(insight.get('params'), dict, insight['rule'])
+
+        top_day = next(i for i in monthly if i['rule'] == 'highest_revenue_day')
+        self.assertEqual(top_day['params']['date'], '2026-01-06')
+        top_branch = next(i for i in monthly if i['rule'] == 'top_branch_by_revenue')
+        self.assertEqual(top_branch['params']['branchId'], self.branch_a.id)
+
+
+class AllBranchesByDayTests(ApiTestCase):
+    """With every branch selected, a day is one day: its branches' revenue is
+    added together, not counted as separate days or overwritten."""
+
+    def test_days_trend_and_daily_average_combine_branches(self):
+        for branch, amount in [(self.branch_a, 1000), (self.branch_b, 2001)]:
+            DailyReport.objects.create(branch=branch, date=date(2026, 1, 5), total_revenue=amount, total_customers=10)
+        DailyReport.objects.create(branch=self.branch_a, date=date(2026, 1, 6), total_revenue=1000, total_customers=5)
+        self.login_as(self.admin)
+        data = self.client.get('/api/dashboard/monthly-analysis/?month=2026-01').data
+        self.assertEqual(data['daysWithReports'], 2)
+        # (1000 + 2001 + 1000) / 2 days = 2000.5 → whole yen, rounded half up
+        self.assertEqual(Decimal(data['dailyAverageRevenue']), Decimal('2001'))
+        self.assertEqual(
+            [(p['date'], Decimal(p['revenue']), p['customers']) for p in data['dailyTrend']],
+            [('2026-01-05', Decimal('3001'), 20), ('2026-01-06', Decimal('1000'), 5)],
+        )
+        self.assertEqual(data['highestRevenueDay']['date'], '2026-01-05')

@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { Plus, EditPen, Delete, Key, Rank, ArrowUp, ArrowDown, Upload } from '@element-plus/icons-vue'
-import { ApiError } from '@/api/http'
+import { ApiError, apiErrorText } from '@/api/http'
 import {
   fetchPaymentMethods,
   renamePaymentMethod,
@@ -90,7 +90,7 @@ async function handleSetReportUnlockPassword() {
     reportUnlockForm.value = { password: '', confirm: '' }
     ElMessage.success(t('common.savedSuccess'))
   } catch (e) {
-    ElMessage.error(e instanceof Error && e.message ? e.message : t('common.unexpectedError'))
+    ElMessage.error(apiErrorText(e, 'common.saveFailed'))
   } finally {
     reportUnlockSaving.value = false
   }
@@ -128,7 +128,7 @@ async function saveOrg() {
     orgSaved.value = { ...orgForm.value }
     ElMessage.success(t('common.savedSuccess'))
   } catch (e) {
-    ElMessage.error(e instanceof Error && e.message ? e.message : t('common.unexpectedError'))
+    ElMessage.error(apiErrorText(e, 'common.saveFailed'))
   } finally {
     orgSaving.value = false
   }
@@ -230,7 +230,7 @@ onMounted(async () => {
 async function handleRename(method: PaymentMethodDef) {
   try {
     const { value } = await ElMessageBox.prompt(
-      t('dailyReport.addPaymentMethodPlaceholder'),
+      t('dailyReport.renamePaymentMethodHint'),
       t('dailyReport.renamePaymentMethod'),
       {
         inputValue: paymentMethodLabel(method),
@@ -241,22 +241,25 @@ async function handleRename(method: PaymentMethodDef) {
     )
     await renamePaymentMethod(method.id, value.trim())
     await loadPaymentMethods()
-  } catch {
-    // cancelled
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
   }
 }
 
 async function handleDelete(method: PaymentMethodDef) {
   try {
-    await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm'), t('common.confirm'), {
+    await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm', { name: paymentMethodLabel(method) }), t('common.confirm'), {
       type: 'warning',
-      confirmButtonText: t('common.confirm'),
+      confirmButtonText: t('common.delete'),
+      confirmButtonClass: 'el-button--danger',
       cancelButtonText: t('common.cancel'),
     })
     await deletePaymentMethod(method.id)
     await loadPaymentMethods()
-  } catch {
-    // cancelled
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.deleteFailed'))
   }
 }
 
@@ -273,8 +276,9 @@ async function handleAdd() {
     )
     await addPaymentMethod(effectivePaymentBranchId.value, value.trim())
     await loadPaymentMethods()
-  } catch {
-    // cancelled
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
   }
 }
 
@@ -393,6 +397,8 @@ async function handleDeleteBranch(branch: { id: string; nameZh: string }) {
   } catch (err) {
     if (err instanceof Error && err.message === 'branch-has-accounts') {
       ElMessage.warning(t('settings.deleteBranchHasAccounts'))
+    } else if (err instanceof Error && err.message === 'branch-has-data') {
+      ElMessage.warning(t('settings.deleteBranchHasData'))
     }
     // otherwise: cancelled
   }
@@ -495,7 +501,7 @@ async function handleSubmitAccount() {
         // Most commonly a weak password (common password, all numeric,
         // too similar to the account name) — the create form doesn't
         // replicate the server's full password-strength check client-side.
-        ElMessage.error(err.messages().join(' ') || t('common.unexpectedError'))
+        ElMessage.error(err.displayMessages().join(' ') || t('common.unexpectedError'))
       } else {
         ElMessage.error(t('common.unexpectedError'))
       }
@@ -576,7 +582,7 @@ async function handleResetPassword(record: AccountRecord) {
   } catch (err) {
     // The length rule above can't catch a common/too-similar/all-numeric
     // password — only the server's own validators know that.
-    ElMessage.error(err instanceof ApiError ? err.messages().join(' ') || t('common.unexpectedError') : t('common.unexpectedError'))
+    ElMessage.error(err instanceof ApiError ? err.displayMessages().join(' ') || t('common.unexpectedError') : t('common.unexpectedError'))
   }
 }
 
@@ -622,7 +628,7 @@ async function handleChangePassword() {
         // numeric, too similar to the account name, …) — the client-side
         // length rule can't catch these, so the server's own message is
         // the only place this reason exists.
-        ElMessage.error(err.messages().join(' ') || t('common.unexpectedError'))
+        ElMessage.error(err.displayMessages().join(' ') || t('common.unexpectedError'))
       } else {
         ElMessage.error(t('common.unexpectedError'))
       }
@@ -747,8 +753,8 @@ async function handleChangePassword() {
         <el-button type="primary" :icon="Plus" @click="openCreateBranch">{{ t('settings.addBranch') }}</el-button>
       </div>
       <el-table :data="branchStore.list">
-        <el-table-column :label="t('settings.branchNameZh')" prop="nameZh" />
-        <el-table-column :label="t('settings.branchNameJa')" prop="nameJa" />
+        <el-table-column :label="t('settings.branchNameZh')" prop="nameZh" min-width="130" />
+        <el-table-column :label="t('settings.branchNameJa')" prop="nameJa" min-width="130" />
         <el-table-column :label="t('common.actions')" width="110" fixed="right">
           <template #default="{ row }">
             <el-button circle text :icon="EditPen" size="small" @click="openEditBranch(row)" />
@@ -767,8 +773,10 @@ async function handleChangePassword() {
         <el-button type="primary" :icon="Plus" @click="openCreateAccount">{{ t('settings.addAccount') }}</el-button>
       </div>
       <el-table :data="accounts">
-        <el-table-column :label="t('settings.accountName')" prop="account" />
-        <el-table-column :label="t('settings.displayName')" prop="displayName" />
+        <!-- min-width: on a phone the table scrolls sideways instead of
+             squeezing "shinsaibashi01" into "shinsaib/ashi01" -->
+        <el-table-column :label="t('settings.accountName')" prop="account" min-width="140" />
+        <el-table-column :label="t('settings.displayName')" prop="displayName" min-width="120" />
         <el-table-column :label="t('settings.accountRole')" width="110">
           <template #default="{ row }">
             <el-tag size="small" :type="row.role === 'admin' ? 'warning' : row.role === 'staff' ? 'success' : 'info'" round>
@@ -833,8 +841,12 @@ async function handleChangePassword() {
         >
           <span v-if="dragOverId === method.id" class="drop-indicator" aria-hidden="true" />
           <el-icon class="drag-handle"><Rank /></el-icon>
-          <span class="method-name">{{ paymentMethodLabel(method) }}</span>
-          <span v-if="method.protected" class="protected-badge">{{ t('settings.paymentMethodProtected') }}</span>
+          <!-- Name and badge wrap as a pair: on a phone the badge drops to a
+               second line instead of squeezing the name to two characters. -->
+          <span class="method-label">
+            <span class="method-name">{{ paymentMethodLabel(method) }}</span>
+            <span v-if="method.protected" class="protected-badge">{{ t('settings.paymentMethodProtected') }}</span>
+          </span>
           <span class="move-buttons">
             <el-button
               circle text :icon="ArrowUp" size="small"
@@ -878,8 +890,9 @@ async function handleChangePassword() {
       </el-form>
     </div>
 
-    <el-dialog
+    <el-dialog @closed="branchFormRef?.clearValidate()"
       v-model="branchDialogVisible"
+      :close-on-click-modal="false"
       :title="branchEditingId ? t('settings.editBranch') : t('settings.addBranch')"
       width="420px"
     >
@@ -897,8 +910,9 @@ async function handleChangePassword() {
       </template>
     </el-dialog>
 
-    <el-dialog
+    <el-dialog @closed="accountFormRef?.clearValidate()"
       v-model="accountDialogVisible"
+      :close-on-click-modal="false"
       :title="accountEditingId ? t('settings.editAccount') : t('settings.addAccount')"
       width="420px"
     >
@@ -1164,13 +1178,23 @@ async function handleChangePassword() {
   gap: 2px;
 }
 
-.method-name {
+.method-label {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.method-name {
   font-size: 13.5px;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .protected-badge {
+  white-space: nowrap;
   font-size: 11px;
   color: var(--text-tertiary);
   border: 1px solid var(--border);

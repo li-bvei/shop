@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { digitsOnly, parseNumericText, sanitizeNumericText } from '@/utils/numericInput'
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -53,8 +54,10 @@ function onScanEnter(event: KeyboardEvent) {
 // --- Tablet camera scan ---------------------------------------------------
 const scanning = ref(false)
 
-function onScanDecode(payload: string) {
-  scanning.value = false
+// The camera hands every code it reads to this, and stays on until one finds
+// vouchers (a voucher code, or a card that has some). Anything else comes back
+// as a message for the scanner to show instead of closing it.
+async function onScanDecode(payload: string): Promise<string | null> {
   let value = payload.trim()
   try {
     const url = new URL(value)
@@ -63,9 +66,18 @@ function onScanDecode(payload: string) {
     /* not a URL — use as-is */
   }
   // An 8-char redemption code vs. a longer card token.
-  mode.value = /^[A-Z0-9]{8}$/i.test(value) ? 'code' : 'card'
+  const scanMode = /^[A-Z0-9]{8}$/i.test(value) ? 'code' : 'card'
+  let found: VoucherRow[]
+  try {
+    found = await verifyVouchers(scanMode === 'code' ? { redemptionCode: value } : { cardToken: value })
+  } catch (err) {
+    return err instanceof ApiError && err.status === 404 ? t('promoRedeem.scanNotFound') : t('promoRedeem.lookupFailed')
+  }
+  mode.value = scanMode
   query.value = value
-  lookup()
+  vouchers.value = found
+  stage.value = 'list'
+  return null
 }
 
 const canLookup = computed(() =>
@@ -121,11 +133,11 @@ async function handleRedeem(v: VoucherRow) {
         {
           confirmButtonText: t('common.confirm'),
           cancelButtonText: t('common.cancel'),
-          inputPattern: /^\d+$/,
-          inputErrorMessage: t('promoRedeem.minSpendInvalid'),
+          // Full-width digits / "3,000" are accepted; decimals are refused.
+          inputValidator: (raw: string) => /^\d+$/.test(sanitizeNumericText(raw, { decimal: true, negative: true })) || t('promoRedeem.minSpendInvalid'),
         },
       )
-      spendAmountYen = Number(value)
+      spendAmountYen = parseNumericText(sanitizeNumericText(value)) ?? 0
     } catch {
       return
     }
@@ -135,6 +147,18 @@ async function handleRedeem(v: VoucherRow) {
       await ElMessageBox.confirm(t('promoRedeem.approveConfirm', { label: v.label }), t('promoRedeem.approveTitle'), {
         type: 'warning',
         confirmButtonText: t('promoRedeem.approve'),
+        cancelButtonText: t('common.cancel'),
+      })
+    } catch {
+      return
+    }
+  } else if (!v.minSpendYen) {
+    // A redemption cannot be undone, and one tap used to spend the coupon
+    // with no question asked. (The amount prompt above already is one.)
+    try {
+      await ElMessageBox.confirm(t('promoRedeem.redeemConfirm', { label: v.label }), t('promoRedeem.redeemConfirmTitle'), {
+        type: 'warning',
+        confirmButtonText: t('promoRedeem.redeemConfirmOk'),
         cancelButtonText: t('common.cancel'),
       })
     } catch {
@@ -233,7 +257,7 @@ onMounted(() => {
             :placeholder="t('promoRedeem.placeholder_tail')"
             autocomplete="off"
             @keydown.enter="onScanEnter"
-            @input="tailQuery = tailQuery.replace(/\D/g, '').slice(0, 4)"
+            @input="tailQuery = digitsOnly(tailQuery, 4)"
           />
         </template>
         <input
@@ -293,7 +317,7 @@ onMounted(() => {
 
     </main>
 
-    <QrScanner v-if="scanning" @decode="onScanDecode" @close="scanning = false" />
+    <QrScanner v-if="scanning" :handle="onScanDecode" @close="scanning = false" />
   </div>
 </template>
 

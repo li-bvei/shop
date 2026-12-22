@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NumberInput from '@/components/NumberInput.vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -162,7 +163,7 @@ async function savePrize() {
     ElMessage.success(t('common.savedSuccess'))
     await load()
   } catch (err) {
-    ElMessage.error(err instanceof ApiError ? err.messages()[0] || t('common.unexpectedError') : t('common.unexpectedError'))
+    ElMessage.error(err instanceof ApiError ? err.displayMessages()[0] || t('common.unexpectedError') : t('common.unexpectedError'))
   } finally {
     savingPrize.value = false
   }
@@ -245,7 +246,7 @@ async function saveMs() {
     ElMessage.success(t('common.savedSuccess'))
     await load()
   } catch (err) {
-    ElMessage.error(err instanceof ApiError ? err.messages()[0] || t('common.unexpectedError') : t('common.unexpectedError'))
+    ElMessage.error(err instanceof ApiError ? err.displayMessages()[0] || t('common.unexpectedError') : t('common.unexpectedError'))
   } finally {
     savingMs.value = false
   }
@@ -340,7 +341,7 @@ async function saveOpt() {
     ElMessage.success(t('common.savedSuccess'))
     await load()
   } catch (err) {
-    ElMessage.error(err instanceof ApiError ? err.messages()[0] || t('common.unexpectedError') : t('common.unexpectedError'))
+    ElMessage.error(err instanceof ApiError ? err.displayMessages()[0] || t('common.unexpectedError') : t('common.unexpectedError'))
   } finally {
     savingOpt.value = false
   }
@@ -442,6 +443,7 @@ function pct(p: Prize) {
     <!-- Prize dialog -->
     <el-dialog
       v-model="prizeDialog"
+      :close-on-click-modal="false"
       :title="editingPrizeId ? t('promotions.editPrize') : t('promotions.addPrize')"
       width="480px"
       append-to-body
@@ -457,25 +459,25 @@ function pct(p: Prize) {
             </el-select>
           </el-form-item>
           <el-form-item :label="t('promotions.weight')">
-            <el-input v-model.number="prizeForm.weight" type="number" />
+            <NumberInput v-model="prizeForm.weight" />
           </el-form-item>
         </div>
 
         <template v-if="prizeForm.rewardType === 'cash_voucher'">
           <div class="form-grid">
             <el-form-item :label="t('promotions.faceYen')">
-              <el-input v-model.number="prizeForm.faceYen" type="number" />
+              <NumberInput v-model="prizeForm.faceYen" />
             </el-form-item>
             <el-form-item :label="t('promotions.minSpendYen')">
-              <el-input v-model.number="prizeForm.minSpendYen" type="number" />
+              <NumberInput v-model="prizeForm.minSpendYen" />
             </el-form-item>
           </div>
         </template>
         <el-form-item v-else-if="prizeForm.rewardType === 'chef_special'" :label="t('promotions.menuValueCapYen')">
-          <el-input v-model.number="prizeForm.menuValueCapYen" type="number" />
+          <NumberInput v-model="prizeForm.menuValueCapYen" />
         </el-form-item>
         <el-form-item v-else-if="prizeForm.rewardType === 'points_refund'" :label="t('promotions.refundPoints')">
-          <el-input v-model.number="prizeForm.refundPoints" type="number" />
+          <NumberInput v-model="prizeForm.refundPoints" />
         </el-form-item>
         <el-form-item v-else :label="t('promotions.label')">
           <el-input v-model="prizeForm.label" :placeholder="t('promotions.labelPlaceholder')" />
@@ -483,14 +485,14 @@ function pct(p: Prize) {
 
         <div class="form-grid">
           <el-form-item :label="t('promotions.totalStock')">
-            <el-input v-model.number="prizeForm.totalStock" type="number" :placeholder="t('promotions.unlimited')" />
+            <NumberInput v-model="prizeForm.totalStock" :placeholder="t('promotions.unlimited')" />
           </el-form-item>
           <el-form-item :label="t('promotions.dailyStock')">
-            <el-input v-model.number="prizeForm.dailyStock" type="number" :placeholder="t('promotions.unlimited')" />
+            <NumberInput v-model="prizeForm.dailyStock" :placeholder="t('promotions.unlimited')" />
           </el-form-item>
         </div>
         <el-form-item v-if="prizeIsVoucher" :label="t('promotions.voucherExpiresAfterDays')">
-          <el-input v-model.number="prizeForm.voucherExpiresAfterDays" type="number" />
+          <NumberInput v-model="prizeForm.voucherExpiresAfterDays" />
         </el-form-item>
         <el-form-item>
           <el-checkbox v-model="prizeForm.requiresManualApproval">{{ t('promotions.requiresApproval') }}</el-checkbox>
@@ -506,6 +508,7 @@ function pct(p: Prize) {
     <!-- Milestone dialog -->
     <el-dialog
       v-model="msDialog"
+      :close-on-click-modal="false"
       :title="editingMsId ? t('promotions.editMilestone') : t('promotions.addMilestone')"
       width="440px"
       append-to-body
@@ -513,7 +516,7 @@ function pct(p: Prize) {
       <el-form label-position="top">
         <div class="form-grid">
           <el-form-item :label="t('promotions.threshold')">
-            <el-input v-model.number="msForm.pointsThreshold" type="number" />
+            <NumberInput v-model="msForm.pointsThreshold" />
           </el-form-item>
           <el-form-item :label="t('promotions.prizeType')">
             <el-select v-model="msForm.rewardType" style="width: 100%">
@@ -522,7 +525,7 @@ function pct(p: Prize) {
           </el-form-item>
         </div>
         <el-form-item v-if="msForm.rewardType === 'cash_voucher'" :label="t('promotions.faceYen')">
-          <el-input v-model.number="msForm.faceYen" type="number" />
+          <NumberInput v-model="msForm.faceYen" />
         </el-form-item>
         <el-form-item v-else :label="t('promotions.label')">
           <el-input v-model="msForm.label" :placeholder="t('promotions.labelPlaceholder')" />
@@ -532,7 +535,7 @@ function pct(p: Prize) {
         </el-form-item>
         <div class="form-grid">
           <el-form-item :label="t('promotions.voucherExpiresAfterDays')">
-            <el-input v-model.number="msForm.voucherExpiresAfterDays" type="number" />
+            <NumberInput v-model="msForm.voucherExpiresAfterDays" />
           </el-form-item>
           <el-form-item>
             <el-checkbox v-model="msForm.active">{{ t('promotions.prizeActive') }}</el-checkbox>
@@ -548,6 +551,7 @@ function pct(p: Prize) {
     <!-- ポイント交換所 dialog -->
     <el-dialog
       v-model="optDialog"
+      :close-on-click-modal="false"
       :title="editingOptId ? t('promotions.editRedemptionOption') : t('promotions.addRedemptionOption')"
       width="460px"
       append-to-body
@@ -558,7 +562,7 @@ function pct(p: Prize) {
         </el-form-item>
         <div class="form-grid">
           <el-form-item :label="t('promotions.pointsCost')">
-            <el-input v-model.number="optForm.pointsCost" type="number" />
+            <NumberInput v-model="optForm.pointsCost" />
           </el-form-item>
           <el-form-item :label="t('promotions.prizeType')">
             <el-select v-model="optForm.rewardType" style="width: 100%">
@@ -568,10 +572,10 @@ function pct(p: Prize) {
         </div>
         <div v-if="optForm.rewardType === 'cash_voucher'" class="form-grid">
           <el-form-item :label="t('promotions.faceYen')">
-            <el-input v-model.number="optForm.faceYen" type="number" />
+            <NumberInput v-model="optForm.faceYen" />
           </el-form-item>
           <el-form-item :label="t('promotions.minSpendYen')">
-            <el-input v-model.number="optForm.minSpendYen" type="number" />
+            <NumberInput v-model="optForm.minSpendYen" />
           </el-form-item>
         </div>
         <el-form-item v-else :label="t('promotions.label')">
@@ -579,10 +583,10 @@ function pct(p: Prize) {
         </el-form-item>
         <div class="form-grid">
           <el-form-item :label="t('promotions.totalStock')">
-            <el-input v-model.number="optForm.totalStock" type="number" :placeholder="t('promotions.unlimited')" />
+            <NumberInput v-model="optForm.totalStock" :placeholder="t('promotions.unlimited')" />
           </el-form-item>
           <el-form-item :label="t('promotions.voucherExpiresAfterDays')">
-            <el-input v-model.number="optForm.voucherExpiresAfterDays" type="number" />
+            <NumberInput v-model="optForm.voucherExpiresAfterDays" />
           </el-form-item>
         </div>
         <el-form-item>

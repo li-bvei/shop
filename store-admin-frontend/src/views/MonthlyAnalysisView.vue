@@ -5,7 +5,7 @@ import { useRouter } from 'vue-router'
 import type { EChartsOption } from 'echarts'
 import type ExcelJS from 'exceljs'
 import { Download, Printer } from '@element-plus/icons-vue'
-import { fetchMonthlyAnalysis, type MonthlyAnalysis } from '@/api/monthlyAnalysis'
+import { fetchMonthlyAnalysis, type Insight, type MonthlyAnalysis } from '@/api/monthlyAnalysis'
 import { fetchYearlyAnalysis, type YearlyAnalysis } from '@/api/yearlyAnalysis'
 import { fetchPaymentMethods } from '@/api/masterData'
 import { useAuthStore } from '@/stores/auth'
@@ -25,7 +25,7 @@ import {
   type AnalysisReportCell, type AnalysisReportDocument,
 } from '@/utils/reports/analysisReport'
 
-const { t, locale } = useI18n()
+const { t, te, locale } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 const branchStore = useBranchStore()
@@ -66,13 +66,22 @@ async function loadPaymentMethodNames() {
   paymentMethodNames.value = names
 }
 
+// Only the newest request may fill the page: switching month or store
+// quickly used to let a slow older answer land last and show the wrong month.
+let loadSeq = 0
+
 async function load() {
+  const seq = ++loadSeq
   await run(async () => {
     const branchId = isAdmin.value ? (selectedBranchId.value || undefined) : (auth.branchId ?? undefined)
     if (viewMode.value === 'month') {
-      monthlyAnalysis.value = await fetchMonthlyAnalysis(selectedMonth.value, branchId)
+      const result = await fetchMonthlyAnalysis(selectedMonth.value, branchId)
+      if (seq !== loadSeq) return
+      monthlyAnalysis.value = result
     } else {
-      yearlyAnalysis.value = await fetchYearlyAnalysis(selectedYear.value, branchId)
+      const result = await fetchYearlyAnalysis(selectedYear.value, branchId)
+      if (seq !== loadSeq) return
+      yearlyAnalysis.value = result
     }
     await loadPaymentMethodNames()
   })
@@ -92,6 +101,38 @@ function deltaText(pct: number | null) {
 
 function branchName(id: string) {
   return branchDisplayName(branchStore.list.find((b) => b.id === id), locale.value, id)
+}
+
+function weekdayName(weekday: string | number | undefined) {
+  const row = monthlyAnalysis.value?.weekdayAverages.find((w) => w.weekday === Number(weekday))
+  if (!row) return ''
+  return locale.value === 'ja' ? row.nameJa : row.nameZh
+}
+
+function amountText(value: string | number | undefined) {
+  return value == null ? '' : formatCurrency(Number(value))
+}
+
+/** An insight in the current UI language. The server's `message` is always
+ * Chinese, so it is only the fallback for a rule this page has no wording for. */
+function insightText(insight: Insight): string {
+  const p = insight.params
+  if (!p) return insight.message
+  const scope = viewMode.value === 'month' ? 'insightRulesMonth' : 'insightRulesYear'
+  const key = `monthlyAnalysis.${scope}.${insight.rule}${p.variant ? `_${p.variant}` : ''}`
+  if (!te(key)) return insight.message
+  const isWeekday = insight.rule === 'best_worst_weekday'
+  return t(key, {
+    ...p,
+    amount: amountText(p.amount),
+    bestAmount: amountText(p.bestAmount),
+    worstAmount: amountText(p.worstAmount),
+    best: isWeekday ? weekdayName(p.bestWeekday) : p.best ? formatMonthKanji(String(p.best)) : '',
+    worst: isWeekday ? weekdayName(p.worstWeekday) : p.worst ? formatMonthKanji(String(p.worst)) : '',
+    branch: p.branchId ? branchName(String(p.branchId)) : p.branchName,
+    method: (p.paymentMethodId && paymentMethodNames.value[String(p.paymentMethodId)]) || p.paymentMethodName,
+    supplier: p.supplierName,
+  })
 }
 
 // 营业额 is the number everyone actually opens this page to check — a
@@ -355,11 +396,9 @@ async function handleDownload() {
 async function writeExcelWorkbook(a: MonthlyAnalysis | YearlyAnalysis) {
   const doc = buildReportDocument(a)
   const detail = detailTableSpec()
-  const branchText = currentBranchLabel()
-  const periodKey = viewMode.value === 'month' ? selectedMonth.value : selectedYear.value
 
   await downloadCustomExcel(
-    `${viewMode.value === 'month' ? '月度经营' : '年度经营'}-${branchText}-${periodKey}`,
+    reportFileName.value,
     t('monthlyAnalysis.pageTitle'),
     (ws) => {
       // Same heading / hero / summary / detail order as the PDF, so the two
@@ -579,7 +618,7 @@ async function handlePrint() {
         <h3>{{ t('monthlyAnalysis.insightsTitle') }}</h3>
         <ul class="insights-list">
           <li v-for="(insight, i) in analysis.insights" :key="i" :class="insight.severity">
-            {{ insight.message }}
+            {{ insightText(insight) }}
           </li>
           <li v-if="!analysis.insights.length" class="empty-hint">{{ t('monthlyAnalysis.insufficientData') }}</li>
         </ul>
@@ -590,14 +629,14 @@ async function handlePrint() {
         <div class="table-scroll desktop-table">
           <el-table :data="monthlyAnalysis.dailyDetail" @row-click="(row: any) => goToDailyReport(row.date, row.branchId)" class="detail-table">
             <el-table-column :label="t('monthlyAnalysis.detailDateColumn')" prop="date" width="110" />
-            <el-table-column v-if="isAdmin" label="分店" width="110">
+            <el-table-column v-if="isAdmin" :label="t('monthlyAnalysis.branch')" width="110">
               <template #default="{ row }">{{ branchName(row.branchId) }}</template>
             </el-table-column>
-            <el-table-column :label="t('monthlyAnalysis.revenue')" width="120">
+            <el-table-column :label="t('monthlyAnalysis.revenue')" width="120" align="right">
               <template #default="{ row }">{{ formatCurrency(row.revenue) }}</template>
             </el-table-column>
-            <el-table-column :label="t('monthlyAnalysis.customers')" prop="customers" width="90" />
-            <el-table-column :label="t('monthlyAnalysis.avgSpend')" width="100">
+            <el-table-column :label="t('monthlyAnalysis.customers')" prop="customers" width="90" align="right" />
+            <el-table-column :label="t('monthlyAnalysis.avgSpend')" width="100" align="right">
               <template #default="{ row }">{{ formatCurrency(row.avgSpend) }}</template>
             </el-table-column>
           </el-table>
@@ -624,11 +663,11 @@ async function handlePrint() {
         <div class="table-scroll desktop-table">
           <el-table :data="yearlyAnalysis.monthlyDetail" class="detail-table">
             <el-table-column :label="t('monthlyAnalysis.detailMonthColumn')" prop="month" width="110" />
-            <el-table-column :label="t('monthlyAnalysis.revenue')" width="120">
+            <el-table-column :label="t('monthlyAnalysis.revenue')" width="120" align="right">
               <template #default="{ row }">{{ formatCurrency(row.revenue) }}</template>
             </el-table-column>
-            <el-table-column :label="t('monthlyAnalysis.customers')" prop="customers" width="90" />
-            <el-table-column :label="t('monthlyAnalysis.avgSpend')" width="100">
+            <el-table-column :label="t('monthlyAnalysis.customers')" prop="customers" width="90" align="right" />
+            <el-table-column :label="t('monthlyAnalysis.avgSpend')" width="100" align="right">
               <template #default="{ row }">{{ formatCurrency(row.avgSpend) }}</template>
             </el-table-column>
           </el-table>

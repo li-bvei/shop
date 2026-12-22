@@ -1,3 +1,6 @@
+import re
+import unicodedata
+
 import django_filters
 from django.conf import settings
 from django.db.models import Q
@@ -704,7 +707,12 @@ class CustomerFilter(django_filters.FilterSet):
         value = (value or '').strip()
         if not value:
             return queryset
-        return queryset.filter(Q(name__icontains=value) | Q(phone__icontains=value))
+        # Phones are stored as bare digits, so "090-1234-5678" (or full-width
+        # digits) used to match nothing. Separators are dropped for the phone
+        # part; the name part still uses the text as typed.
+        digits = re.sub(r'[\s\-‐‑–—―−ー().]', '', unicodedata.normalize('NFKC', value))
+        phone_query = digits if digits.isdigit() else value
+        return queryset.filter(Q(name__icontains=value) | Q(phone__icontains=phone_query))
 
 
 class CustomerViewSet(viewsets.ModelViewSet):

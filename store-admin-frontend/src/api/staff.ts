@@ -93,8 +93,13 @@ export async function fetchAllStaff(): Promise<StaffMember[]> {
   return rows.map(fromDto)
 }
 
-export async function fetchStaffByBranch(branchId: string): Promise<StaffMember[]> {
-  const params = new URLSearchParams({ branch: branchId, status: 'active' })
+/** Active staff only, unless `includeInactive` — needed wherever past records
+ * are shown, since staff who have left are still named on them. */
+export async function fetchStaffByBranch(
+  branchId: string, { includeInactive = false }: { includeInactive?: boolean } = {},
+): Promise<StaffMember[]> {
+  const params = new URLSearchParams({ branch: branchId })
+  if (!includeInactive) params.set('status', 'active')
   const rows = await http.get<StaffDto[]>(`/staff/?${params.toString()}`)
   return rows.map(fromDto)
 }

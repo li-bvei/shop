@@ -21,6 +21,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useIsMobile } from '@/composables/useIsMobile'
 import { usePagedDocumentPrint } from '@/composables/usePagedDocumentPrint'
 import { renderOffscreenPagesToPdf } from '@/utils/pdfExport'
+import { todayJst } from '@/utils/format'
 import { GUIDE_SECTIONS, sectionsFor, type GuideSection } from '@/utils/guide/guideContent'
 import {
   GUIDE_PAGE_WIDTH_PX, buildGuidePages,
@@ -113,7 +114,8 @@ function buildDocument(): GuideDocument {
   }
 }
 
-const fileName = computed(() => `${t('guide.pageTitle')}_${new Date().toISOString().slice(0, 10)}`)
+// JST date: the UTC one was still yesterday before 9:00 in Japan.
+const fileName = computed(() => `${t('guide.pageTitle')}_${todayJst()}`)
 
 async function handleDownloadPdf() {
   pdfDownloading.value = true

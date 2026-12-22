@@ -131,9 +131,9 @@ export function computeCashRegisterTotal(
 }
 
 /** The register's fixed-amount comparison, shared by the desktop form and the
- * phone form. `status` is 'empty' until something has actually been entered
- * (a float or a count) — an untouched register reads "please count" rather
- * than a misleading "short ¥130,000". */
+ * phone form. `status` is 'empty' until a count has been entered — an
+ * uncounted register reads "please count" rather than a misleading
+ * "short ¥130,000". */
 export function computeCashRegisterStatus(
   counts: Record<string, number | null | undefined>,
   cashRegisterFloat: Record<string, number | null | undefined>,
@@ -141,8 +141,10 @@ export function computeCashRegisterStatus(
 ) {
   const actual = computeCashRegisterTotal(counts, cashRegisterFloat)
   const difference = actual - expectedTotal
-  const hasInput = Object.values(cashRegisterFloat).some((v) => (Number(v) || 0) > 0)
-    || CASH_REGISTER_DENOMINATIONS.some((denomination) => counts[String(denomination)] != null)
+  // Only a count means the register has been counted. The float alone is
+  // pre-filled from the day before, so a new day used to open on a red
+  // "short" before anyone had counted anything.
+  const hasInput = CASH_REGISTER_DENOMINATIONS.some((denomination) => counts[String(denomination)] != null)
   return {
     actual,
     difference,
@@ -200,9 +202,10 @@ export function syncPaymentAmountKeysOn(
 </script>
 
 <script setup lang="ts">
+import { apiErrorText } from '@/api/http'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Plus, Close, Wallet, EditPen, User, CreditCard, Tickets,
   CircleCheckFilled, WarningFilled, CircleCloseFilled,
@@ -216,10 +219,12 @@ import {
   type ExpenseSuggestion,
 } from '@/api/masterData'
 import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
+import { personInChargeChoices, staffDisplayName } from '@/utils/staffNames'
 import type { PaymentMethodDef } from '@/api/masterData'
 import { fetchCashRegisterDefaults, updateCashRegisterDefaults, type CashRegisterDefaults } from '@/api/cashRegisterDefaults'
 import { formatCurrency, formatSignedCurrency } from '@/utils/format'
 import MoneyInput from '@/components/MoneyInput.vue'
+import NumberInput from '@/components/NumberInput.vue'
 
 const props = defineProps<{
   branchId: string
@@ -277,7 +282,7 @@ const cashCarryover = computed(() => (
 // Only hall (front-of-house) staff can be recorded as the person in charge
 // of the daily report — kitchen staff aren't customer/cash-facing, so
 // listing them here would just invite the wrong person being picked.
-const hallStaff = computed(() => staffList.value.filter((s) => s.workArea === 'hall'))
+const hallStaff = computed(() => personInChargeChoices(staffList.value, data.value.personInCharge))
 
 function paymentMethodLabel(method: PaymentMethodDef) {
   return method.customName || (method.i18nKey ? t(method.i18nKey) : '')
@@ -308,7 +313,7 @@ async function refreshPaymentMethods() {
 async function loadReferenceData() {
   const [methods, staff, suggestions, defaults] = await Promise.all([
     fetchPaymentMethods(props.branchId),
-    fetchStaffByBranch(props.branchId),
+    fetchStaffByBranch(props.branchId, { includeInactive: true }),
     fetchExpenseSuggestions(props.branchId),
     fetchCashRegisterDefaults(props.branchId),
   ])
@@ -379,7 +384,7 @@ function applyQuickSuggestion(suggestion: SuggestionOption) {
 async function handleRenamePaymentMethod(method: PaymentMethodDef) {
   try {
     const { value } = await ElMessageBox.prompt(
-      t('dailyReport.addPaymentMethodPlaceholder'),
+      t('dailyReport.renamePaymentMethodHint'),
       t('dailyReport.renamePaymentMethod'),
       {
         inputValue: paymentMethodLabel(method),
@@ -390,22 +395,25 @@ async function handleRenamePaymentMethod(method: PaymentMethodDef) {
     )
     await renamePaymentMethod(method.id, value.trim())
     await refreshPaymentMethods()
-  } catch {
-    // cancelled
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
   }
 }
 
 async function handleDeletePaymentMethod(method: PaymentMethodDef) {
   try {
-    await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm'), t('common.confirm'), {
+    await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm', { name: paymentMethodLabel(method) }), t('common.confirm'), {
       type: 'warning',
-      confirmButtonText: t('common.confirm'),
+      confirmButtonText: t('common.delete'),
+      confirmButtonClass: 'el-button--danger',
       cancelButtonText: t('common.cancel'),
     })
     await deletePaymentMethod(method.id)
     await refreshPaymentMethods()
-  } catch {
-    // cancelled
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.deleteFailed'))
   }
 }
 
@@ -422,8 +430,9 @@ async function handleAddPaymentMethod() {
     )
     await addPaymentMethod(props.branchId, value.trim())
     await refreshPaymentMethods()
-  } catch {
-    // cancelled
+  } catch (err) {
+    // 'cancel' / 'close' = the dialog was dismissed; anything else failed.
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
   }
 }
 </script>
@@ -439,7 +448,7 @@ async function handleAddPaymentMethod() {
           style="width: 200px"
           :placeholder="t('dailyReport.personInChargePlaceholder')"
         >
-          <el-option v-for="s in hallStaff" :key="s.id" :value="s.id" :label="s.name" />
+          <el-option v-for="s in hallStaff" :key="s.id" :value="s.id" :label="staffDisplayName(hallStaff, s.id, t('staff.statusInactive'))" />
         </el-select>
       </div>
 
@@ -450,11 +459,11 @@ async function handleAddPaymentMethod() {
         </div>
         <div class="stat-tile">
           <label>{{ t('dailyReport.totalCustomers') }}</label>
-          <el-input v-model.number="data.totalCustomers" type="number" />
+          <NumberInput v-model="data.totalCustomers" />
         </div>
         <div class="stat-tile">
           <label>{{ t('dailyReport.groupCount') }}</label>
-          <el-input v-model.number="data.groupCount" type="number" />
+          <NumberInput v-model="data.groupCount" />
         </div>
       </div>
 
@@ -466,27 +475,34 @@ async function handleAddPaymentMethod() {
         </div>
         <div class="stat-tile">
           <label>{{ t('dailyReport.morningCustomers') }}</label>
-          <el-input v-model.number="data.morningCustomers" type="number" />
+          <NumberInput v-model="data.morningCustomers" />
         </div>
         <div class="stat-tile">
           <label>{{ t('dailyReport.morningGroupCount') }}</label>
-          <el-input v-model.number="data.morningGroupCount" type="number" />
+          <NumberInput v-model="data.morningGroupCount" />
         </div>
       </div>
       <div class="stat-grid">
-        <div class="stat-tile auto">
+        <div class="stat-tile auto" :class="{ 'is-negative': derived.afternoonRevenue < 0 }">
           <label>{{ t('dailyReport.afternoonRevenueAuto') }}</label>
           <el-input :model-value="formatCurrency(derived.afternoonRevenue)" disabled />
         </div>
-        <div class="stat-tile auto">
+        <div class="stat-tile auto" :class="{ 'is-negative': derived.afternoonCustomers < 0 }">
           <label>{{ t('dailyReport.afternoonCustomersAuto') }}</label>
           <el-input :model-value="derived.afternoonCustomers" disabled />
         </div>
-        <div class="stat-tile auto">
+        <div class="stat-tile auto" :class="{ 'is-negative': derived.afternoonGroupCount < 0 }">
           <label>{{ t('dailyReport.afternoonGroupCountAuto') }}</label>
           <el-input :model-value="derived.afternoonGroupCount" disabled />
         </div>
       </div>
+      <p
+        v-if="derived.afternoonRevenue < 0 || derived.afternoonCustomers < 0 || derived.afternoonGroupCount < 0"
+        class="split-warning"
+        role="alert"
+      >
+        {{ t('dailyReport.morningExceedsTotal') }}
+      </p>
     </section>
 
     <div class="two-col-section">
@@ -513,8 +529,10 @@ async function handleAddPaymentMethod() {
                 class="pm-input"
               />
               <div class="pm-actions no-print" :class="{ 'is-hidden': method.protected }">
-                <el-button circle text :icon="EditPen" size="small" @click="handleRenamePaymentMethod(method)" />
-                <el-button circle text :icon="Close" size="small" @click="handleDeletePaymentMethod(method)" />
+                <!-- tabindex -1: Tab goes amount → amount. These two change the
+                     branch's master list, also reachable in Settings. -->
+                <el-button circle text :icon="EditPen" size="small" tabindex="-1" :aria-label="t('dailyReport.renamePaymentMethod')" @click="handleRenamePaymentMethod(method)" />
+                <el-button circle text :icon="Close" size="small" tabindex="-1" :aria-label="t('dailyReport.deletePaymentMethod')" @click="handleDeletePaymentMethod(method)" />
               </div>
             </div>
           </div>
@@ -525,6 +543,36 @@ async function handleAddPaymentMethod() {
       </section>
 
       <div class="cash-expense-col">
+        <section class="report-section col expense-section">
+          <div class="section-title expense-label-row">
+            <span><el-icon class="field-icon"><Tickets /></el-icon>{{ t('dailyReport.expenseTitle') }}</span>
+            <span class="expense-total">{{ t('dailyReport.expenseTotal') }} {{ formatCurrency(derived.expenseTotal) }}</span>
+          </div>
+          <div v-for="(row, index) in data.expenses" :key="index" class="expense-row">
+            <div class="i1">
+              <el-autocomplete
+                v-model="row.itemName"
+                :placeholder="t('dailyReport.itemNamePlaceholder')"
+                :fetch-suggestions="querySuggestions"
+                @select="(s: SuggestionOption) => handleSelectSuggestion(row, s)"
+              />
+            </div>
+            <MoneyInput v-model="row.amount" class="i2" />
+            <el-input v-model="row.purpose" class="i3" :placeholder="t('dailyReport.purposePlaceholder')" />
+            <el-button circle text :icon="Close" class="remove-row-btn no-print" @click="removeExpenseRow(index)" />
+          </div>
+
+          <div v-if="!readonly" class="expense-actions no-print">
+            <span class="add-row-btn" @click="addExpenseRow"><el-icon><Plus /></el-icon>{{ t('dailyReport.addExpenseRow') }}</span>
+            <span
+              v-for="s in topSuggestions"
+              :key="s.itemName"
+              class="suggest-tag"
+              @click="applyQuickSuggestion(s)"
+            >{{ s.itemName }}</span>
+          </div>
+        </section>
+
         <section class="report-section col cash-register-section">
           <div class="section-title">
             <el-icon class="field-icon"><Wallet /></el-icon>{{ t('dailyReport.cashRegisterTitle') }}
@@ -540,35 +588,27 @@ async function handleAddPaymentMethod() {
               </div>
               <div v-for="denomination in CASH_REGISTER_DENOMINATIONS" :key="denomination" class="cash-register-row">
                 <strong>{{ formatCurrency(denomination) }}</strong>
-                <el-input
-                  v-model.number="data.cashRegisterCounts[String(denomination)]"
-                  type="number"
-                  min="0"
-                  step="1"
+                <NumberInput
+                  v-model="data.cashRegisterCounts[String(denomination)]"
                   class="cash-register-quantity"
                 />
                 <span class="cash-register-subtotal">{{ formatCurrency(cashRegisterRowSubtotal(denomination)) }}</span>
-                <el-input
+                <NumberInput
                   v-if="(CASH_REGISTER_FLOAT_DENOMINATIONS as readonly number[]).includes(denomination)"
-                  v-model.number="data.cashRegisterFloat[String(denomination)]"
-                  type="number"
-                  min="0"
-                  step="1"
+                  v-model="data.cashRegisterFloat[String(denomination)]"
                   class="cash-register-default"
                 />
-                <span v-else class="cash-register-default-empty" />
+                <span v-else class="cash-register-default-empty" aria-hidden="true">—</span>
               </div>
             </div>
             <div class="cash-register-summary">
               <div class="cash-register-summary-row">
                 <span>{{ t('dailyReport.cashRegisterExpected') }}</span>
-                <el-input
+                <NumberInput
                   v-if="allowCashRegisterDefaultEdits"
-                  v-model.number="cashRegisterDefaults.expectedTotal"
-                  type="number"
-                  min="0"
-                  step="1"
+                  v-model="cashRegisterDefaults.expectedTotal"
                   size="small"
+                  prefix="¥"
                   class="cash-register-expected-input"
                   :disabled="savingExpectedTotal"
                   @change="handleUpdateExpectedTotal"
@@ -603,36 +643,6 @@ async function handleAddPaymentMethod() {
                 <p v-else class="cash-register-carryover-note">{{ t('dailyReport.cashRegisterPreviousDayUnavailable') }}</p>
               </div>
             </div>
-          </div>
-        </section>
-
-        <section class="report-section col expense-section">
-          <div class="section-title expense-label-row">
-            <span><el-icon class="field-icon"><Tickets /></el-icon>{{ t('dailyReport.expenseTitle') }}</span>
-            <span class="expense-total">{{ t('dailyReport.expenseTotal') }} {{ formatCurrency(derived.expenseTotal) }}</span>
-          </div>
-          <div v-for="(row, index) in data.expenses" :key="index" class="expense-row">
-            <div class="i1">
-              <el-autocomplete
-                v-model="row.itemName"
-                :placeholder="t('dailyReport.itemNamePlaceholder')"
-                :fetch-suggestions="querySuggestions"
-                @select="(s: SuggestionOption) => handleSelectSuggestion(row, s)"
-              />
-            </div>
-            <MoneyInput v-model="row.amount" class="i2" />
-            <el-input v-model="row.purpose" class="i3" :placeholder="t('dailyReport.purposePlaceholder')" />
-            <el-button circle text :icon="Close" class="remove-row-btn no-print" @click="removeExpenseRow(index)" />
-          </div>
-
-          <div v-if="!readonly" class="expense-actions no-print">
-            <span class="add-row-btn" @click="addExpenseRow"><el-icon><Plus /></el-icon>{{ t('dailyReport.addExpenseRow') }}</span>
-            <span
-              v-for="s in topSuggestions"
-              :key="s.itemName"
-              class="suggest-tag"
-              @click="applyQuickSuggestion(s)"
-            >{{ s.itemName }}</span>
           </div>
         </section>
       </div>
@@ -720,6 +730,23 @@ async function handleAddPaymentMethod() {
   background: transparent;
 }
 
+/* 午後 = 合計 − 午前 went negative: the morning figure is larger than the
+ * day's total, almost always a typo in one of the two. */
+.stat-tile.is-negative {
+  border-color: var(--el-color-danger);
+}
+
+.stat-tile.is-negative :deep(.el-input__inner) {
+  color: var(--el-color-danger);
+  -webkit-text-fill-color: var(--el-color-danger);
+}
+
+.split-warning {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--el-color-danger);
+}
+
 .section-title {
   display: flex;
   align-items: center;
@@ -751,10 +778,6 @@ async function handleAddPaymentMethod() {
   min-width: 0;
 }
 
-.cash-expense-col > .expense-section {
-  order: -1;
-}
-
 .cash-expense-col > .report-section {
   margin-bottom: 0;
 }
@@ -779,20 +802,24 @@ async function handleAddPaymentMethod() {
 
 .pm-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 11px 2px;
   border-bottom: 1px solid var(--border);
-  gap: 10px;
+  gap: 6px 10px;
 }
 
+/* A name never breaks mid-word ("クレジットカー/ド"): when it does not fit
+   beside the amount, the amount moves to its own line, still right-aligned
+   in the same column as every other row's. */
 .pm-name {
   font-size: 13.5px;
   display: flex;
   align-items: center;
   gap: 8px;
   color: var(--text-primary);
-  min-width: 0;
+  white-space: nowrap;
 }
 
 .pm-dot {
@@ -808,6 +835,7 @@ async function handleAddPaymentMethod() {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .pm-input {
@@ -1040,6 +1068,11 @@ async function handleAddPaymentMethod() {
   width: 76px;
 }
 
+.cash-register-default-empty {
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
 .cash-register-default :deep(.el-input__inner) {
   text-align: right;
 }
@@ -1066,11 +1099,21 @@ async function handleAddPaymentMethod() {
 
 .cash-register-summary-row {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   padding: 4px 0;
   color: var(--text-secondary);
   font-size: 11px;
+}
+
+.cash-register-summary-row > span {
+  white-space: nowrap;
+}
+
+.cash-register-summary-row > :last-child {
+  margin-left: auto;
 }
 
 .cash-register-summary-row strong {

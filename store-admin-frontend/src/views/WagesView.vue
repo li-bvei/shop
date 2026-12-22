@@ -16,6 +16,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import { branchDisplayName, currentMonthJst, formatCurrency } from '@/utils/format'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import { confirmDiscardChanges, useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
 import { downloadTableExcel } from '@/utils/excelExport'
 
 const { t, locale } = useI18n()
@@ -37,30 +38,75 @@ function statusLabel(status: WageMonthlyClosingRecord['status']) {
   return t(`wages.simpleStatus.${status}`)
 }
 
-async function load(createIfMissing = true) {
+// Bonus amount/note as last saved, per result row: a bonus typed in but not
+// yet saved with 賞与を保存 is lost by 計算, month/branch switches and
+// leaving the page — and 確定 would lock in the old amount.
+const savedBonus = ref<Record<string, string>>({})
+function bonusKey(row: WageEmployeeResultRecord) { return `${row.bonusAmount ?? 0}\u0000${row.bonusNote}` }
+function rememberSavedBonus() {
+  savedBonus.value = Object.fromEntries((closing.value?.employeeResults ?? []).map((row) => [row.id, bonusKey(row)]))
+}
+const hasUnsavedBonus = computed(() =>
+  (closing.value?.employeeResults ?? []).some((row) => row.id in savedBonus.value && savedBonus.value[row.id] !== bonusKey(row)),
+)
+useUnsavedChangesGuard(() => hasUnsavedBonus.value)
+
+let loadSeq = 0
+/** Only reads: just looking at a month must not create its closing record
+ * (that happens on 計算／更新). `createIfMissing` is for that button. */
+async function load(createIfMissing = false) {
   if (!activeBranchId.value || !month.value) return
+  const seq = ++loadSeq
   await run(async () => {
     const [rows, employees] = await Promise.all([
       fetchWageMonthlyClosings({ branchId: activeBranchId.value }),
       fetchStaffByBranch(activeBranchId.value),
     ])
+    // A newer branch/month was picked while this was loading.
+    if (seq !== loadSeq) return
     staff.value = employees
     closing.value = rows.find((row) => row.month.slice(0, 7) === month.value) ?? null
     if (!closing.value && createIfMissing) {
       closing.value = await createWageMonthlyClosing(activeBranchId.value, `${month.value}-01`)
     }
+    rememberSavedBonus()
   })
 }
 
 async function calculate() {
+  if (hasUnsavedBonus.value) {
+    ElMessage.warning(t('wages.saveBonusFirst'))
+    return
+  }
   if (!closing.value) await load(true)
   if (!closing.value || closing.value.status !== 'draft') return
   closing.value = await generateWageResults(closing.value.id)
+  rememberSavedBonus()
   ElMessage.success(t('wages.calculatedUpdated'))
 }
 
+// The same button confirms and then (admin) locks: a double click used to do
+// both, so it is disabled while a request runs and locking asks first.
+const closingBusy = ref(false)
+
 async function confirmMonth() {
-  if (!closing.value) return
+  if (!closing.value || closingBusy.value) return
+  if (hasUnsavedBonus.value) {
+    ElMessage.warning(t('wages.saveBonusFirst'))
+    return
+  }
+  if (closing.value.status === 'confirmed' && isAdmin.value) {
+    try {
+      await ElMessageBox.confirm(t('wages.lockConfirm'), t('wages.lockThisMonth'), {
+        type: 'warning',
+        confirmButtonText: t('wages.lockThisMonth'),
+        cancelButtonText: t('common.cancel'),
+      })
+    } catch {
+      return
+    }
+  }
+  closingBusy.value = true
   try {
     if (closing.value.status === 'draft') closing.value = await confirmWageMonthlyClosing(closing.value.id)
     else if (closing.value.status === 'confirmed' && isAdmin.value) closing.value = await lockWageMonthlyClosing(closing.value.id)
@@ -75,6 +121,8 @@ async function confirmMonth() {
     } else {
       ElMessage.warning(t('wages.needsRegenerateHint'))
     }
+  } finally {
+    closingBusy.value = false
   }
 }
 
@@ -108,12 +156,14 @@ function replaceResult(updated: WageEmployeeResultRecord) {
   if (!closing.value) return
   const index = closing.value.employeeResults.findIndex((row) => row.id === updated.id)
   if (index >= 0) closing.value.employeeResults[index] = updated
+  savedBonus.value = { ...savedBonus.value, [updated.id]: bonusKey(updated) }
 }
 
 async function saveTransportation(row: WageEmployeeResultRecord) {
   if (closing.value?.status !== 'draft') return
   replaceResult(await updateWageEmployeeResultTransportation(row.id, {
-    override: row.monthlyTransportationOverride ?? row.transportationAmount,
+    // Emptied box = back to the rule's default (null clears the override).
+    override: row.monthlyTransportationOverride ?? null,
     reason: row.transportationOverrideReason,
   }))
 }
@@ -159,7 +209,7 @@ async function clearPeriod(row: WageEmployeeResultRecord) {
 async function handleDownload() {
   if (!closing.value) return
   await downloadTableExcel(
-    `工资-${branchLabel(activeBranchId.value)}-${month.value}`,
+    `${t('wages.simplePageTitle')}-${branchLabel(activeBranchId.value)}-${month.value}`,
     t('wages.simplePageTitle'),
     [
       { header: t('scheduling.employee'), key: 'name', width: 16 },
@@ -191,11 +241,24 @@ async function handleDownload() {
 
 onMounted(async () => {
   await branchStore.ensureLoaded()
-  if (isAdmin.value && !activeBranchId.value) activeBranchId.value = branchStore.list[0]?.id ?? ''
-  await load(true)
+  if (isAdmin.value && !activeBranchId.value) {
+    activeBranchId.value = branchStore.list[0]?.id ?? ''
+    if (activeBranchId.value) return // the watch below loads it
+  }
+  await load()
 })
 
-watch([activeBranchId, month], () => load(true))
+let revertingSwitch = false
+watch([activeBranchId, month], async (_next, [oldBranch, oldMonth]) => {
+  if (revertingSwitch) { revertingSwitch = false; return }
+  if (hasUnsavedBonus.value && !(await confirmDiscardChanges())) {
+    revertingSwitch = true
+    activeBranchId.value = oldBranch
+    month.value = oldMonth
+    return
+  }
+  await load()
+})
 </script>
 
 <template>
@@ -215,8 +278,8 @@ watch([activeBranchId, month], () => load(true))
         </el-select>
         <span v-else class="branch-label">{{ branchLabel(activeBranchId) }}</span>
         <el-date-picker v-model="month" type="month" value-format="YYYY-MM" :clearable="false" style="width: 150px" />
-        <el-button type="primary" :disabled="closing?.status !== 'draft'" @click="calculate">{{ t('wages.calculateUpdate') }}</el-button>
-        <el-button type="success" :disabled="!closing || closing.status === 'locked'" @click="confirmMonth">
+        <el-button type="primary" :disabled="!!closing && closing.status !== 'draft'" @click="calculate">{{ t('wages.calculateUpdate') }}</el-button>
+        <el-button type="success" :disabled="!closing || closing.status === 'locked'" :loading="closingBusy" @click="confirmMonth">
           {{ closing?.status === 'confirmed' && isAdmin ? t('wages.lockThisMonth') : t('wages.confirmThisMonth') }}
         </el-button>
         <el-button v-if="isAdmin && closing?.status === 'confirmed'" @click="unconfirmMonth">{{ t('wages.unconfirmThisMonth') }}</el-button>
@@ -248,8 +311,8 @@ watch([activeBranchId, month], () => load(true))
           </el-table-column>
           <el-table-column prop="attendanceDays" :label="t('wages.attendanceDays')" width="92" />
           <el-table-column :label="t('wages.actualHours')" width="92"><template #default="{ row }">{{ (row.totalMinutes / 60).toFixed(1) }}h</template></el-table-column>
-          <el-table-column :label="t('wages.hourlyRate')" width="100"><template #default="{ row }">{{ row.hourlyRate === null ? '—' : formatCurrency(row.hourlyRate) }}</template></el-table-column>
-          <el-table-column :label="t('wages.baseAmount')" width="112"><template #default="{ row }">{{ formatCurrency(row.baseAmount) }}</template></el-table-column>
+          <el-table-column :label="t('wages.hourlyRate')" width="100" align="right"><template #default="{ row }">{{ row.hourlyRate === null ? '—' : formatCurrency(row.hourlyRate) }}</template></el-table-column>
+          <el-table-column :label="t('wages.baseAmount')" width="112" align="right"><template #default="{ row }">{{ formatCurrency(row.baseAmount) }}</template></el-table-column>
           <el-table-column :label="t('wages.transportationAmount2')" width="180">
             <template #default="{ row }">
               <div class="stacked-cell">
@@ -276,7 +339,7 @@ watch([activeBranchId, month], () => load(true))
               </div>
             </template>
           </el-table-column>
-          <el-table-column :label="t('wages.estimatedTotal')" width="120"><template #default="{ row }"><strong>{{ formatCurrency(row.estimatedTotal) }}</strong></template></el-table-column>
+          <el-table-column :label="t('wages.estimatedTotal')" width="120" align="right"><template #default="{ row }"><strong>{{ formatCurrency(row.estimatedTotal) }}</strong></template></el-table-column>
           <el-table-column :label="t('common.status')" width="90"><template #default>{{ statusLabel(closing.status) }}</template></el-table-column>
         </el-table>
         <p v-else-if="!loading" class="empty-hint">{{ t('wages.noClosingSelected') }}</p>

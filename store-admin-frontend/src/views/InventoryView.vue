@@ -8,6 +8,7 @@ import { fetchProducts, lookupProductByJan, type Product } from '@/api/products'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import { branchDisplayName } from '@/utils/format'
+import { toHalfWidth } from '@/utils/numericInput'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 
 const { t, locale } = useI18n()
@@ -90,7 +91,8 @@ function openAdjustDialog(type: 'in' | 'out', row?: Stock) {
 // digits into whatever input is focused, then send Enter. This handler is
 // the entire "scanning" implementation — no hardware API involved.
 async function handleJanScan() {
-  const jan = janScanValue.value.trim()
+  // The IME may turn scanned digits full-width — fold them back first.
+  const jan = toHalfWidth(janScanValue.value).trim()
   if (!jan) return
   const product = await lookupProductByJan(jan)
   if (product) {
@@ -191,7 +193,7 @@ function transactionLabel(type: StockTransactionType) {
         <el-tab-pane :label="t('inventory.historyTab')" name="history">
           <el-table :data="transactions" v-loading="loading" :empty-text="t('inventory.empty')">
             <el-table-column prop="createdAt" :label="t('inventory.time')" width="170">
-              <template #default="{ row }">{{ new Date(row.createdAt).toLocaleString('ja-JP') }}</template>
+              <template #default="{ row }">{{ new Date(row.createdAt).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' }) }}</template>
             </el-table-column>
             <el-table-column v-if="isAdmin && !selectedBranchId" :label="t('inventory.branch')" width="110">
               <template #default="{ row }">{{ branchName(row.branchId) }}</template>
@@ -204,7 +206,7 @@ function transactionLabel(type: StockTransactionType) {
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="quantity" :label="t('inventory.quantity')" width="90" />
+            <el-table-column prop="quantity" :label="t('inventory.quantity')" width="90" align="right" />
             <el-table-column prop="note" :label="t('inventory.note')" min-width="150" show-overflow-tooltip />
             <el-table-column prop="operatorName" :label="t('inventory.operator')" width="110" />
           </el-table>
@@ -214,6 +216,7 @@ function transactionLabel(type: StockTransactionType) {
 
     <el-dialog
       v-model="adjustDialogVisible"
+      :close-on-click-modal="false"
       :title="adjustForm.transactionType.endsWith('_in') ? t('inventory.stockIn') : t('inventory.stockOut')"
       width="440px"
     >

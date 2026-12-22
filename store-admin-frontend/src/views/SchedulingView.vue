@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NumberInput from '@/components/NumberInput.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -36,13 +37,14 @@ import {
   type ActualWorkRecord,
 } from '@/api/scheduling'
 import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
-import { ApiError } from '@/api/http'
+import { ApiError, apiErrorText } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import { branchDisplayName, currentMonthJst } from '@/utils/format'
 import { reconcileScheduleSave, type ScheduleSaveOutcome } from '@/utils/scheduleSaveResults'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { usePrintFit } from '@/composables/usePrintFit'
+import { confirmDiscardChanges, useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
 import { downloadTableExcel } from '@/utils/excelExport'
 import { endsNextDay, formatHours, paidMinutes, shiftTimesError, type ShiftTimes } from '@/utils/shiftTime'
 
@@ -63,9 +65,18 @@ function employeeName(id: string) {
   return staffList.value.find((s) => s.id === id)?.name ?? id
 }
 
+// Month and branch can change faster than the server answers. Each loader
+// keeps a counter and drops an answer that is no longer the newest; a slow
+// older one landing last used to show another month's (or store's) shifts.
+let staffLoadSeq = 0
+let gridLoadSeq = 0
+let actualLoadSeq = 0
+
 async function loadStaff() {
   if (!activeBranchId.value) return
-  staffList.value = await fetchStaffByBranch(activeBranchId.value)
+  const seq = ++staffLoadSeq
+  const rows = await fetchStaffByBranch(activeBranchId.value)
+  if (seq === staffLoadSeq) staffList.value = rows
 }
 
 async function handleGenerateActualRecords(period: SchedulePeriod) {
@@ -222,11 +233,14 @@ function cellTooltip(employeeId: string, date: string) {
 
 async function loadGrid() {
   if (!activeBranchId.value) return
+  const seq = ++gridLoadSeq
+  const stale = () => seq !== gridLoadSeq
   await runGridLoad(async () => {
     const [setting, branchTemplates] = await Promise.all([
       fetchBranchScheduleSetting(activeBranchId.value),
       fetchShiftTemplates(activeBranchId.value),
     ])
+    if (stale()) return
     scheduleSetting.value = setting
     templates.value = branchTemplates
     if (brush.value !== 'edit' && brush.value !== 'off' && !templateById.value.get(brush.value)?.active) {
@@ -234,6 +248,7 @@ async function loadGrid() {
     }
     const monthStart = monthFirstDay(gridMonth.value)
     const allPeriods = await fetchSchedulePeriods({ branchId: activeBranchId.value })
+    if (stale()) return
     gridPeriod.value = allPeriods.find((p) => p.month === monthStart) ?? null
     gridDays.value = buildDays(gridMonth.value)
 
@@ -249,6 +264,7 @@ async function loadGrid() {
         fetchShifts({ periodId }),
         fetchAvailabilityRequests({ periodId }),
       ])
+      if (stale()) return
       gridAvailability.value = availability
       for (const s of shifts) {
         const row = grid[s.employeeId]
@@ -286,6 +302,7 @@ const dirtyCount = computed(() => {
   }
   return n
 })
+useUnsavedChangesGuard(() => dirtyCount.value > 0)
 
 // What a click on a cell does. 'edit' opens the editor, where any time can
 // be typed; a template id or 'off' paints that straight onto the cell, so
@@ -426,7 +443,8 @@ function applyBatchRange() {
     }
   }
   batchDialogVisible.value = false
-  ElMessage.success(t('common.savedSuccess'))
+  // Only filled into the grid — 保存 still has to be pressed.
+  ElMessage.success(t('scheduling.appliedNotSaved'))
 }
 
 async function copyPreviousMonth() {
@@ -456,7 +474,7 @@ async function copyPreviousMonth() {
       if (!sameShift(getCell(emp.id, d.date).shift, next)) setCell(emp.id, d.date, next)
     }
   }
-  ElMessage.success(t('common.savedSuccess'))
+  ElMessage.success(t('scheduling.appliedNotSaved'))
 }
 
 // ---- Save / publish ----------------------------------------------------
@@ -514,7 +532,7 @@ async function saveDraft() {
       }
       const err = r.reason
       if (err instanceof ShiftOverrideRequiredError) needOverride.push(item)
-      else failed.push({ item, message: err instanceof Error ? err.message : String(err) })
+      else failed.push({ item, message: saveFailureText(err) })
     })
 
     if (needOverride.length) {
@@ -530,7 +548,7 @@ async function saveDraft() {
           const item = needOverride[i]
           if (!item) return
           if (r.status === 'fulfilled') outcomes.push({ key: `${item.employeeId}:${item.date}`, ok: true, shiftId: r.value })
-          else failed.push({ item, message: r.reason instanceof Error ? r.reason.message : String(r.reason) })
+          else failed.push({ item, message: saveFailureText(r.reason) })
         })
       } catch {
         for (const item of needOverride) {
@@ -572,6 +590,13 @@ async function saveDraft() {
   }
 }
 
+/** A failed cell save as words ('このスタッフの他のシフトと時間が重複しています'),
+ * not 'API error 400'. */
+function saveFailureText(err: unknown): string {
+  if (err instanceof ApiError) return apiErrorText(err)
+  return err instanceof Error ? err.message : String(err)
+}
+
 async function handlePublishMonth() {
   if (dirtyCount.value > 0) {
     ElMessage.warning(t('scheduling.savePendingBeforePublishHint'))
@@ -608,11 +633,11 @@ const { fitAndPrint } = usePrintFit(printRoot, {
   marginMm: 8, pageWidthMm: 297, pageHeightMm: 210, minScale: 0.6,
 })
 
-// e.g. "心斋桥店-2026年08月-排班表"
+// e.g. "心斎橋店-2026年08月-シフト表"
 async function printGrid() {
   const [year, month] = gridMonth.value.split('-')
   const originalTitle = document.title
-  document.title = `${branchLabel(activeBranchId.value)}-${year}年${month}月-排班表`
+  document.title = `${branchLabel(activeBranchId.value)}-${year}年${month}月-${t('scheduling.printFileSuffix')}`
   await fitAndPrint()
   document.title = originalTitle
 }
@@ -657,7 +682,7 @@ const exceptionCount = computed(() => actualRecords.value.filter(needsAttention)
 
 async function handleDownloadActual() {
   await downloadTableExcel(
-    `出勤表-${branchLabel(activeBranchId.value)}-${gridMonth.value}`,
+    `${t('scheduling.actualFilePrefix')}-${branchLabel(activeBranchId.value)}-${gridMonth.value}`,
     t('scheduling.actualWorkTab'),
     [
       { header: t('scheduling.workDate'), key: 'date', width: 14 },
@@ -692,12 +717,14 @@ async function handleDownloadActual() {
 
 async function loadActualRecords() {
   if (!activeBranchId.value) return
+  const seq = ++actualLoadSeq
   await runActualLoad(async () => {
-    actualRecords.value = await fetchActualWorkRecords({
+    const rows = await fetchActualWorkRecords({
       branchId: activeBranchId.value,
       dateFrom: monthFirstDay(gridMonth.value),
       dateTo: monthLastDay(gridMonth.value),
     })
+    if (seq === actualLoadSeq) actualRecords.value = rows
   })
 }
 
@@ -720,7 +747,7 @@ async function handleSaveActual() {
       actualStart: actualEditForm.absent ? null : actualEditForm.actualStart,
       actualEnd: actualEditForm.absent ? null : actualEditForm.actualEnd,
       crossesMidnight: actualEditForm.crossesMidnight,
-      actualBreakMinutes: actualEditForm.actualBreakMinutes,
+      actualBreakMinutes: actualEditForm.actualBreakMinutes ?? 0,
       absent: actualEditForm.absent,
       statutoryHoliday: actualEditForm.statutoryHoliday,
       adjustmentReason: actualEditForm.adjustmentReason,
@@ -825,18 +852,28 @@ function openTemplateDialog(tpl?: ShiftTemplate) {
   templateDialogVisible.value = true
 }
 
+// A double click on 保存 used to create the same template twice.
+const savingTemplate = ref(false)
+
 async function saveTemplate() {
-  if (templateFormError.value) return
+  if (templateFormError.value || savingTemplate.value) return
   const payload: ShiftTemplateInput = {
     branchId: activeBranchId.value, name: templateForm.name.trim(), startTime: templateForm.startTime,
     endTime: templateForm.endTime, breakMinutes: Number(templateForm.breakMinutes) || 0,
     color: templateForm.color, sortOrder: templateForm.sortOrder, active: templateForm.active,
   }
-  if (templateForm.id) await updateShiftTemplate(templateForm.id, payload)
-  else await createShiftTemplate(payload)
-  templateDialogVisible.value = false
-  ElMessage.success(t('common.savedSuccess'))
-  await reloadTemplates()
+  savingTemplate.value = true
+  try {
+    if (templateForm.id) await updateShiftTemplate(templateForm.id, payload)
+    else await createShiftTemplate(payload)
+    templateDialogVisible.value = false
+    ElMessage.success(t('common.savedSuccess'))
+    await reloadTemplates()
+  } catch (err) {
+    ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  } finally {
+    savingTemplate.value = false
+  }
 }
 
 async function setTemplateActive(tpl: ShiftTemplate, active: boolean) {
@@ -895,7 +932,18 @@ onMounted(async () => {
   await loadAll()
 })
 
-watch(activeBranchId, loadAll)
+// Switching branch reloads the grid, so unsaved cells would be lost: ask,
+// and put the old branch back when the user wants to keep editing.
+let revertingBranch = false
+watch(activeBranchId, async (_next, previous) => {
+  if (revertingBranch) { revertingBranch = false; return }
+  if (dirtyCount.value > 0 && !(await confirmDiscardChanges())) {
+    revertingBranch = true
+    activeBranchId.value = previous
+    return
+  }
+  await loadAll()
+})
 </script>
 
 <template>
@@ -1167,7 +1215,8 @@ watch(activeBranchId, loadAll)
     </div>
 
     <el-dialog
-      v-model="cellEditor.visible" width="420px"
+      v-model="cellEditor.visible"
+      :close-on-click-modal="false" width="420px"
       :title="t('scheduling.cellEditorTitle', { name: employeeName(cellEditor.employeeId), date: cellEditor.date })"
     >
       <div v-if="activeTemplates.length" class="editor-templates">
@@ -1210,7 +1259,7 @@ watch(activeBranchId, loadAll)
       </template>
     </el-dialog>
 
-    <el-dialog v-model="templateDialogVisible" width="420px" :title="templateForm.id ? t('scheduling.editTemplate') : t('scheduling.addTemplate')">
+    <el-dialog v-model="templateDialogVisible" :close-on-click-modal="false" width="420px" :title="templateForm.id ? t('scheduling.editTemplate') : t('scheduling.addTemplate')">
       <el-form label-position="top">
         <el-form-item :label="t('scheduling.templateName')">
           <el-input v-model="templateForm.name" maxlength="40" :placeholder="t('scheduling.templateNamePlaceholder')" />
@@ -1246,11 +1295,11 @@ watch(activeBranchId, loadAll)
       </p>
       <template #footer>
         <el-button @click="templateDialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :disabled="!!templateFormError" @click="saveTemplate">{{ t('common.save') }}</el-button>
+        <el-button type="primary" :disabled="!!templateFormError" :loading="savingTemplate" @click="saveTemplate">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="batchDialogVisible" :title="t('scheduling.batchApplyTitle')" width="420px">
+    <el-dialog v-model="batchDialogVisible" :close-on-click-modal="false" :title="t('scheduling.batchApplyTitle')" width="420px">
       <el-form label-position="top">
         <el-form-item :label="t('scheduling.batchApplyEmployee')">
           <el-select v-model="batchApply.employeeId" style="width: 100%">
@@ -1293,7 +1342,7 @@ watch(activeBranchId, loadAll)
       </template>
     </el-dialog>
 
-    <el-dialog v-model="actualEditDialogVisible" :title="t('scheduling.actualWorkTab')" width="440px">
+    <el-dialog v-model="actualEditDialogVisible" :close-on-click-modal="false" :title="t('scheduling.actualWorkTab')" width="440px">
       <p v-if="actualEditingPlanned" class="planned-reference">
         {{ t('scheduling.plannedTime') }}：{{ plannedLabel(actualEditingPlanned) }}
         <span v-if="actualEditingPlanned.plannedBreakMinutes !== null">
@@ -1317,7 +1366,7 @@ watch(activeBranchId, loadAll)
             <el-checkbox v-model="actualEditForm.crossesMidnight" />
           </el-form-item>
           <el-form-item :label="t('scheduling.actualBreakMinutes')">
-            <el-input v-model.number="actualEditForm.actualBreakMinutes" type="number" />
+            <NumberInput v-model="actualEditForm.actualBreakMinutes" />
           </el-form-item>
         </template>
         <el-form-item :label="t('scheduling.statutoryHoliday')">
@@ -1427,6 +1476,15 @@ watch(activeBranchId, loadAll)
 
 .area-section + .area-section {
   margin-top: 20px;
+}
+
+/* overflow-x makes this box the scroll container its sticky header sticks
+   to — and the box never scrolled vertically, so on a page scroll the staff
+   names went off screen with it. Capped to the viewport, the box scrolls
+   itself and the header row stays put. Print resets it (see @media print). */
+.area-grid-scroll {
+  max-height: calc(100vh - 140px);
+  overflow: auto;
 }
 
 .area-section h4 {
@@ -1785,6 +1843,7 @@ html[data-theme='dark'] .color-choice[class*='cell-color-'] {
   .grid-scroll {
     overflow: visible;
     border: none;
+    max-height: none;
   }
 
   .schedule-grid {

@@ -34,7 +34,10 @@ export async function createAccount(payload: CreateAccountPayload): Promise<Acco
     if (err instanceof ApiError && err.status === 400) {
       const msgs = err.messages()
       if (msgs.some((m) => m.includes('already has a login account'))) throw new Error('employee-already-has-account')
-      throw new Error('account-exists')
+      // Only an error on the account name itself means "taken"; a weak
+      // password (or anything else) is passed on so its real reason shows.
+      const body = err.body as Record<string, unknown> | null
+      if (body && typeof body === 'object' && 'account' in body) throw new Error('account-exists')
     }
     throw err
   }

@@ -149,3 +149,15 @@ a {
     page-break-after: avoid;
   }
 }
+
+/* A page title never breaks mid-word ("仕入先管/理") to make room for the
+   buttons beside it — the buttons wrap instead. */
+.page-header > h3,
+.page-header > div > h3 {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.page-header {
+  gap: 12px;
+}

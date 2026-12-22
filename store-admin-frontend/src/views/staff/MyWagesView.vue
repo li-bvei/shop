@@ -79,7 +79,7 @@ async function handleDownload(row: WageEmployeeResultRecord) {
           <template #default="{ row }">{{ row.closingMonth.slice(0, 7) }}</template>
         </el-table-column>
         <el-table-column :label="t('settings.accountBranch')" width="120" prop="closingBranchName" />
-        <el-table-column :label="t('wages.closingStatus.locked')" width="100">
+        <el-table-column :label="t('common.status')" width="100">
           <template #default="{ row }">
             <el-tag size="small" :type="row.closingStatus === 'locked' ? 'success' : 'info'" round>
               {{ closingStatusLabel(row.closingStatus) }}
@@ -87,16 +87,16 @@ async function handleDownload(row: WageEmployeeResultRecord) {
           </template>
         </el-table-column>
         <el-table-column :label="t('wages.attendanceDays')" width="100" prop="attendanceDays" />
-        <el-table-column :label="t('wages.baseAmount')" width="110">
+        <el-table-column :label="t('wages.baseAmount')" width="110" align="right">
           <template #default="{ row }">{{ formatCurrency(row.baseAmount) }}</template>
         </el-table-column>
-        <el-table-column :label="t('wages.transportationAmount2')" width="100">
+        <el-table-column :label="t('wages.transportationAmount2')" width="100" align="right">
           <template #default="{ row }">{{ formatCurrency(row.transportationAmount) }}</template>
         </el-table-column>
-        <el-table-column :label="t('wages.bonusAmount')" width="100">
+        <el-table-column :label="t('wages.bonusAmount')" width="100" align="right">
           <template #default="{ row }">{{ formatCurrency(row.bonusAmount) }}</template>
         </el-table-column>
-        <el-table-column :label="t('wages.estimatedTotal')" width="130">
+        <el-table-column :label="t('wages.estimatedTotal')" width="130" align="right">
           <template #default="{ row }">{{ formatCurrency(row.estimatedTotal) }}</template>
         </el-table-column>
         <el-table-column :label="t('common.actions')" width="100" fixed="right">
@@ -117,8 +117,8 @@ async function handleDownload(row: WageEmployeeResultRecord) {
               <el-table-column :label="t('scheduling.actualBreakMinutes')" width="90">
                 <template #default="{ row: d }">{{ d.actualBreakMinutes ?? '—' }}</template>
               </el-table-column>
-              <el-table-column :label="t('wages.totalMinutes')" prop="totalMinutes" width="100" />
-              <el-table-column :label="t('wages.baseAmount')" width="100">
+              <el-table-column :label="t('wages.totalMinutes')" prop="totalMinutes" width="100" align="right" />
+              <el-table-column :label="t('wages.baseAmount')" width="100" align="right">
                 <template #default="{ row: d }">{{ formatCurrency(d.baseAmount) }}</template>
               </el-table-column>
             </el-table>

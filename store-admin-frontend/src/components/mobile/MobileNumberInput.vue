@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId } from 'vue'
+import { parseNumericText, sanitizeNumericText } from '@/utils/numericInput'
 
 /** Phone-sized number field: 56px tall, 20px digits, always with a real
  * <label> (never a placeholder standing in for one). Binds `number | null`
@@ -18,19 +19,20 @@ const props = defineProps<{
 const id = useId()
 const focused = ref(false)
 
-const display = computed<string>({
-  get() {
-    if (model.value == null || Number.isNaN(model.value)) return ''
-    return focused.value ? String(model.value) : model.value.toLocaleString('ja-JP')
-  },
-  set(raw: string) {
-    const cleaned = props.decimal ? raw.replace(/[^\d.]/g, '') : raw.replace(/[^\d]/g, '')
-    if (cleaned === '' || cleaned === '.') { model.value = null; return }
-    const parsed = Number(cleaned)
-    model.value = Number.isNaN(parsed) ? null : parsed
-  },
+const display = computed<string>(() => {
+  if (model.value == null || Number.isNaN(model.value)) return ''
+  return focused.value ? String(model.value) : model.value.toLocaleString('ja-JP', { maximumFractionDigits: 20 })
 })
-function onInput(event: Event) { display.value = (event.target as HTMLInputElement).value }
+/** Full-width digits / commas are folded (an IME often types them); the
+ * cleaned text is written straight back into the box, because when the
+ * number does not change Vue does not re-render and the box would keep
+ * showing text that is not the saved value. */
+function onInput(event: Event) {
+  const input = event.target as HTMLInputElement
+  const cleaned = sanitizeNumericText(input.value, { decimal: props.decimal })
+  if (input.value !== cleaned) input.value = cleaned
+  model.value = parseNumericText(cleaned)
+}
 </script>
 
 <template>

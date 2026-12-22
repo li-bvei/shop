@@ -145,7 +145,11 @@ export async function saveDailyReport(
 ): Promise<number> {
   const headers = unlockToken ? { 'X-Report-Unlock-Token': unlockToken } : undefined
   if (id) {
-    await http.patch(`/daily-reports/${id}/`, toDto(branchId, date, data), headers)
+    // The row's date/branch never change on update: sending them would let
+    // a stale id (from the day shown before a date switch) move that report
+    // onto the new date.
+    const { date: _date, branch: _branch, ...changes } = { branch: undefined, ...toDto(branchId, date, data) }
+    await http.patch(`/daily-reports/${id}/`, changes, headers)
     return id
   }
   const created = await http.post<DailyReportDto>('/daily-reports/', toDto(branchId, date, data), headers)

@@ -345,6 +345,17 @@ class DeleteCustomerTests(ApiTestCase):
         self.assertTrue(PointsLedger.objects.filter(customer__isnull=True).exists())
 
 
+class CustomerSearchTests(ApiTestCase):
+    def test_phone_search_ignores_hyphens_and_full_width_digits(self):
+        register_customer(organization=self.org, phone='09012345678', name='佐藤')
+        self.login_as(self.admin)
+        for typed in ['090-1234-5678', '０９０ー１２３４', '1234-5678', '佐藤']:
+            resp = self.client.get('/api/promotions/customers/', {'search': typed})
+            self.assertEqual(resp.status_code, 200, typed)
+            rows = resp.data['results'] if isinstance(resp.data, dict) else resp.data
+            self.assertEqual([r['phone'] for r in rows], ['09012345678'], typed)
+
+
 # ---------------------------------------------------------------------------
 # Guest API
 # ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { parseNumericText, sanitizeNumericText } from '@/utils/numericInput'
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -105,11 +106,30 @@ function extractCardToken(payload: string): string {
   }
 }
 
-function onScanDecode(payload: string) {
-  scanning.value = false
+function enterAmountStage(found: CustomerLookup) {
+  customer.value = found
+  requestId.value = newRequestId()
+  stage.value = 'amount'
+  focusAmount()
+}
+
+// The camera hands every code it reads to this, and stays on until one is a
+// member card we know. Anything else (another QR, an unregistered card) comes
+// back as a message for the scanner to show instead of closing it.
+async function onScanDecode(payload: string): Promise<string | null> {
+  const token = extractCardToken(payload)
+  let found: CustomerLookup
+  try {
+    found = await lookupCustomer({ cardToken: token })
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return t('promoVerify.scanNotCard')
+    if (err instanceof ApiError && err.status === 403) return t('promoVerify.blocked')
+    return t('promoVerify.lookupFailed')
+  }
   manualMode.value = 'card'
-  tokenValue.value = extractCardToken(payload)
-  handleLookup()
+  tokenValue.value = token
+  enterAmountStage(found)
+  return null
 }
 
 async function handleLookup() {
@@ -118,10 +138,7 @@ async function handleLookup() {
   busy.value = true
   try {
     const query = manualMode.value === 'phone' ? { phone: raw } : { cardToken: raw }
-    customer.value = await lookupCustomer(query)
-    requestId.value = newRequestId()
-    stage.value = 'amount'
-    focusAmount()
+    enterAmountStage(await lookupCustomer(query))
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) ElMessage.warning(t('promoVerify.notFound'))
     else if (err instanceof ApiError && err.status === 403) ElMessage.error(t('promoVerify.blocked'))
@@ -133,6 +150,15 @@ async function handleLookup() {
   }
 }
 
+/** Full-width digits / commas are folded; an emptied box is null (not 0),
+ * so 確定 stays disabled instead of recording a ¥0 visit. */
+function onAmountInput(event: Event) {
+  const input = event.target as HTMLInputElement
+  const cleaned = sanitizeNumericText(input.value)
+  if (input.value !== cleaned) input.value = cleaned
+  amount.value = parseNumericText(cleaned)
+}
+
 function onAmountEnter(event: KeyboardEvent) {
   if (event.isComposing) return
   handleConfirm()
@@ -140,8 +166,8 @@ function onAmountEnter(event: KeyboardEvent) {
 
 async function handleConfirm() {
   if (busy.value || !customer.value) return
-  const value = Number(amount.value)
-  if (!Number.isFinite(value) || value < 0) {
+  const value = amount.value
+  if (value === null || !Number.isFinite(value) || value < 0) {
     ElMessage.warning(t('promoVerify.amountInvalid'))
     return
   }
@@ -256,12 +282,12 @@ onMounted(() => {
           <span class="yen">¥</span>
           <input
             ref="amountInput"
-            v-model.number="amount"
+            :value="amount ?? ''"
             class="big-input amount"
-            type="number"
+            type="text"
             inputmode="numeric"
-            min="0"
-            step="1"
+            autocomplete="off"
+            @input="onAmountInput"
             @keydown.enter="onAmountEnter"
           />
         </div>
@@ -304,7 +330,7 @@ onMounted(() => {
       </ul>
     </footer>
 
-    <QrScanner v-if="scanning" @decode="onScanDecode" @close="scanning = false" />
+    <QrScanner v-if="scanning" :handle="onScanDecode" @close="scanning = false" />
   </div>
 </template>
 

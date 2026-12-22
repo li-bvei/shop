@@ -1,4 +1,4 @@
-import { http } from './http'
+import { http, ApiError } from './http'
 
 // Platform (super-admin) API — cross-tenant oversight, entitlements, accounts.
 
@@ -172,11 +172,20 @@ export async function updatePlatformBranch(
   }))
 }
 
-/** Rejects with an Error whose message is 'branch-has-accounts' if the
- * branch still has login accounts on it — same guard as a tenant's own
- * Settings screen. */
+/** Rejects with an Error whose message is 'branch-has-accounts' (login
+ * accounts still on it) or 'branch-has-data' (business records would be
+ * cascade-deleted) — same guard as a tenant's own Settings screen. */
 export async function deletePlatformBranch(branchId: string): Promise<void> {
-  await http.delete(`/platform/branches/${branchId}/`)
+  try {
+    await http.delete(`/platform/branches/${branchId}/`)
+  } catch (err) {
+    if (err instanceof ApiError) {
+      const msgs = err.messages()
+      if (msgs.some((m) => m.includes('branch-has-accounts'))) throw new Error('branch-has-accounts')
+      if (msgs.some((m) => m.includes('branch-has-data'))) throw new Error('branch-has-data')
+    }
+    throw err
+  }
 }
 
 export interface PlatformUser {

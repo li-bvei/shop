@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { digitsOnly } from '@/utils/numericInput'
+import { birthdayDaysInMonth } from '@/utils/birthday'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ApiError } from '@/api/http'
@@ -20,6 +22,11 @@ const { t, locale } = useI18n()
 const storeToken = computed(() => (route.query.t as string) || '')
 const submitting = ref(false)
 const errorMsg = ref('')
+// Why the automatic check-in of a returning customer did not happen. It used
+// to be swallowed by a silent jump to the card page, so the customer
+// believed they had checked in. `registerHere`: their card belongs to
+// another chain, so this store's sign-up choice is shown with the notice.
+const checkinFailure = ref<{ message: string; registerHere: boolean } | null>(null)
 
 // First screen after scanning the store QR gives a new customer and a
 // returning one equal footing: two choices, not a sign-up form with a
@@ -65,9 +72,20 @@ onMounted(async () => {
         query: { visited: r.alreadyCheckedIn ? 'again' : '1' },
       })
       return
-    } catch {
-      router.replace({ name: 'guest-card' })
-      return
+    } catch (err) {
+      const body = err instanceof ApiError ? JSON.stringify(err.body) : ''
+      if (err instanceof ApiError && err.status === 404) {
+        // The card saved on this phone no longer exists: treat as a new
+        // visitor and show this store's normal first screen.
+      } else if (body.includes('customer-outside-organization')) {
+        checkinFailure.value = { message: t('guest.checkinOtherChain'), registerHere: true }
+      } else {
+        let message = t('guest.checkinFailed')
+        if (body.includes('live-qr')) message = t('guest.checkinNeedsLiveQr')
+        else if (body.includes('store-token-invalid')) message = t('guest.errStoreToken')
+        checkinFailure.value = { message, registerHere: false }
+        return
+      }
     }
   }
 
@@ -90,7 +108,20 @@ const form = reactive({
 const pinError = computed(() => form.pin.length > 0 && !/^\d{6}$/.test(form.pin))
 
 const months = Array.from({ length: 12 }, (_, i) => i + 1)
-const days = Array.from({ length: 31 }, (_, i) => i + 1)
+const days = computed(() => Array.from({ length: birthdayDaysInMonth(form.birthdayMonth) }, (_, i) => i + 1))
+// 1/31 → change the month to 4: the 31st no longer exists, so ask again.
+watch(() => form.birthdayMonth, () => {
+  if (Number(form.birthdayDay) > days.value.length) form.birthdayDay = ''
+})
+
+// Shown under the greyed-out button, so it's clear what's still missing.
+const missingItems = computed(() => {
+  const items: string[] = []
+  if (form.phone.trim().length < 10) items.push(t('guest.phone'))
+  if (!birthdayMd.value) items.push(t('guest.birthday'))
+  if (!form.consent) items.push(t('guest.consentShort'))
+  return items
+})
 
 const canSubmit = computed(
   () =>
@@ -159,17 +190,27 @@ async function submit() {
 
     <div v-if="!storeToken" class="g-notice is-error">{{ t('guest.errStoreToken') }}</div>
 
+    <template v-else-if="checkinFailure && !checkinFailure.registerHere">
+      <div class="g-notice is-error" role="alert">{{ checkinFailure.message }}</div>
+      <button type="button" class="g-btn-primary" @click="router.replace({ name: 'guest-card' })">
+        {{ t('guest.openMyCard') }}
+      </button>
+    </template>
+
     <!-- Equal-weight choice: new customer / returning customer -->
-    <div v-else-if="stage === 'choose'" class="choice">
-      <button type="button" class="choice-card" @click="stage = 'form'">
-        <span class="choice-title">{{ t('guest.landingNew') }}</span>
-        <span class="choice-sub">{{ t('guest.landingNewSub') }}</span>
-      </button>
-      <button type="button" class="choice-card" @click="goLogin">
-        <span class="choice-title">{{ t('guest.landingHave') }}</span>
-        <span class="choice-sub">{{ t('guest.landingHaveSub') }}</span>
-      </button>
-    </div>
+    <template v-else-if="stage === 'choose'">
+      <div v-if="checkinFailure" class="g-notice is-info" role="status">{{ checkinFailure.message }}</div>
+      <div class="choice">
+        <button type="button" class="choice-card" @click="stage = 'form'">
+          <span class="choice-title">{{ t('guest.landingNew') }}</span>
+          <span class="choice-sub">{{ t('guest.landingNewSub') }}</span>
+        </button>
+        <button type="button" class="choice-card" @click="goLogin">
+          <span class="choice-title">{{ t('guest.landingHave') }}</span>
+          <span class="choice-sub">{{ t('guest.landingHaveSub') }}</span>
+        </button>
+      </div>
+    </template>
 
     <form v-else class="g-form" @submit.prevent="submit">
       <button type="button" class="g-back" @click="stage = 'choose'">← {{ t('common.back') }}</button>
@@ -194,13 +235,13 @@ async function submit() {
       <div class="g-field">
         <span class="g-field-label">{{ t('guest.birthday') }} <em class="g-req">{{ t('guest.required') }}</em></span>
         <div class="g-date-row">
-          <select v-model="form.birthdayMonth" class="g-select">
-            <option value="">{{ t('guest.month') }}</option>
+          <select v-model="form.birthdayMonth" class="g-select" :aria-label="t('guest.month')">
+            <option value="">--</option>
             <option v-for="m in months" :key="m" :value="m">{{ m }}</option>
           </select>
           <span>{{ t('guest.month') }}</span>
-          <select v-model="form.birthdayDay" class="g-select">
-            <option value="">{{ t('guest.day') }}</option>
+          <select v-model="form.birthdayDay" class="g-select" :aria-label="t('guest.day')">
+            <option value="">--</option>
             <option v-for="d in days" :key="d" :value="d">{{ d }}</option>
           </select>
           <span>{{ t('guest.day') }}</span>
@@ -218,7 +259,7 @@ async function submit() {
           autocomplete="off"
           maxlength="6"
           :placeholder="t('guest.pinPlaceholder')"
-          @input="form.pin = form.pin.replace(/\D/g, '').slice(0, 6)"
+          @input="form.pin = digitsOnly(form.pin, 6)"
         />
         <span class="g-hint" :class="{ 'is-error': pinError }">
           {{ pinError ? t('guest.errPinFormat') : t('guest.pinHint') }}
@@ -235,6 +276,9 @@ async function submit() {
       <button type="submit" class="g-btn-primary" :disabled="!canSubmit">
         {{ submitting ? t('guest.submitting') : t('guest.registerSubmit') }}
       </button>
+      <p v-if="!submitting && missingItems.length" class="g-hint g-missing" aria-live="polite">
+        {{ t('guest.stillNeeded', { items: missingItems.join('、') }) }}
+      </p>
       <button type="button" class="g-link" @click="goLogin">{{ t('guest.haveCard') }}</button>
     </form>
   </div>

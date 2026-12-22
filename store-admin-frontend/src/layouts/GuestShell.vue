@@ -66,15 +66,13 @@ onBeforeUnmount(() => {
 }
 
 .guest-topbar {
-  position: absolute;
-  top: 16px;
-  left: 0;
-  right: 0;
+  /* In the page flow, not floating over it: floating, the switch covered the
+     end of the page title on a 375px-wide phone. */
+  position: relative;
   z-index: 5;
   display: flex;
   justify-content: flex-end;
-  padding: 0 22px;
-  pointer-events: none;
+  margin-bottom: 4px;
 }
 
 .lang-toggle {
@@ -114,9 +112,6 @@ onBeforeUnmount(() => {
 
 @media (max-width: 360px) {
   .guest-shell {
-    padding-inline: 18px;
-  }
-  .guest-topbar {
     padding-inline: 18px;
   }
 }

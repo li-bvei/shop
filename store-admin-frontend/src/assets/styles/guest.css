@@ -144,6 +144,12 @@
   color: var(--guest-danger);
 }
 
+/* "未入力：…" under a disabled submit button */
+.g-hint.g-missing {
+  margin: -4px 0 0;
+  text-align: center;
+}
+
 .guest-shell .g-input,
 .guest-shell .g-select {
   width: 100%;

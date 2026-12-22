@@ -18,32 +18,38 @@ onMounted(async () => {
   await branchStore.ensureLoaded()
 })
 
+// ↑ green / ↓ red only for a real change: no change is a grey "±0", and
+// nothing to compare against (no report the day before) is a grey "—".
+function delta(value: number | null, unit: string, vsKey: string) {
+  const vs = t(vsKey)
+  if (value === null || value === undefined) return { tone: 'flat', text: `— ${vs}` }
+  if (value === 0) return { tone: 'flat', text: `±0${unit} ${vs}` }
+  return { tone: value > 0 ? 'up' : 'down', text: `${value > 0 ? '↑' : '↓'} ${Math.abs(value)}${unit} ${vs}` }
+}
+
 const kpis = computed(() => {
   if (!summary.value) return []
+  const s = summary.value
   return [
     {
       label: t('dashboard.todayRevenue'),
-      value: formatCurrency(summary.value.todayRevenue),
-      deltaUp: summary.value.todayRevenueDeltaPct >= 0,
-      deltaText: `${summary.value.todayRevenueDeltaPct >= 0 ? '↑' : '↓'} ${Math.abs(summary.value.todayRevenueDeltaPct)}% ${t('dashboard.vsYesterday')}`,
+      value: formatCurrency(s.todayRevenue),
+      delta: delta(s.todayRevenueDeltaPct, '%', 'dashboard.vsYesterday'),
     },
     {
       label: t('dashboard.customerCount'),
-      value: formatNumber(summary.value.customerCount),
-      deltaUp: summary.value.customerCountDelta >= 0,
-      deltaText: `${summary.value.customerCountDelta >= 0 ? '↑' : '↓'} ${Math.abs(summary.value.customerCountDelta)}${t('dashboard.personUnit')} ${t('dashboard.vsYesterday')}`,
+      value: formatNumber(s.customerCount),
+      delta: delta(s.customerCountDelta, t('dashboard.personUnit'), 'dashboard.vsYesterday'),
     },
     {
       label: t('dashboard.avgSpend'),
-      value: formatCurrency(summary.value.avgSpend),
-      deltaUp: summary.value.avgSpendDeltaPct >= 0,
-      deltaText: `${summary.value.avgSpendDeltaPct >= 0 ? '↑' : '↓'} ${Math.abs(summary.value.avgSpendDeltaPct)}% ${t('dashboard.vsYesterday')}`,
+      value: formatCurrency(s.avgSpend),
+      delta: delta(s.avgSpendDeltaPct, '%', 'dashboard.vsYesterday'),
     },
     {
       label: t('dashboard.monthlyPurchasing'),
-      value: formatCurrency(summary.value.monthlyPurchasing),
-      deltaUp: summary.value.monthlyPurchasingDeltaPct >= 0,
-      deltaText: `${summary.value.monthlyPurchasingDeltaPct >= 0 ? '↑' : '↓'} ${Math.abs(summary.value.monthlyPurchasingDeltaPct)}% ${t('dashboard.vsLastMonth')}`,
+      value: formatCurrency(s.monthlyPurchasing),
+      delta: delta(s.monthlyPurchasingDeltaPct, '%', 'dashboard.vsLastMonth'),
     },
   ]
 })
@@ -142,7 +148,7 @@ const branchOption = computed<EChartsOption>(() => {
       <div v-for="kpi in kpis" :key="kpi.label" class="kpi-card">
         <div class="label">{{ kpi.label }}</div>
         <div class="value">{{ kpi.value }}</div>
-        <div class="delta" :class="kpi.deltaUp ? 'up' : 'down'">{{ kpi.deltaText }}</div>
+        <div class="delta" :class="kpi.delta.tone">{{ kpi.delta.text }}</div>
       </div>
     </div>
 
@@ -159,7 +165,8 @@ const branchOption = computed<EChartsOption>(() => {
           <span>{{ t('dashboard.branchCompare') }}</span>
           <small>{{ t('dashboard.todayRevenueSub') }}</small>
         </h3>
-        <v-chart class="chart" :option="branchOption" autoresize />
+        <v-chart v-if="summary?.branchRevenueToday.length" class="chart" :option="branchOption" autoresize />
+        <el-empty v-else class="chart" :image-size="64" :description="t('dashboard.noReportsToday')" />
       </div>
     </div>
   </div>
@@ -211,6 +218,10 @@ const branchOption = computed<EChartsOption>(() => {
 
 .delta.down {
   color: var(--danger);
+}
+
+.delta.flat {
+  color: var(--text-tertiary);
 }
 
 .grid-2col {

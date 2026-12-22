@@ -11,6 +11,7 @@ import {
 } from '@/api/scheduling'
 import { useAuthStore } from '@/stores/auth'
 import { currentMonthJst } from '@/utils/format'
+import { confirmDiscardChanges, useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
 
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -42,16 +43,34 @@ const dayRows = ref<DayRow[]>([])
 
 const isEditable = computed(() => selectedPeriod.value?.status === 'collecting')
 
+/** Every YYYY-MM-DD from start to end. Counted in UTC on purpose: a local
+ * midnight turned into toISOString() is the previous day in Japan (UTC+9),
+ * which shifted the whole list by one day. */
 function enumerateDates(start: string, end: string): string[] {
+  const toUtc = (date: string) => {
+    const [y = 1970, m = 1, d = 1] = date.split('-').map(Number)
+    return new Date(Date.UTC(y, m - 1, d))
+  }
   const dates: string[] = []
-  const cursor = new Date(`${start}T00:00:00`)
-  const endDate = new Date(`${end}T00:00:00`)
+  const cursor = toUtc(start)
+  const endDate = toUtc(end)
   while (cursor <= endDate) {
     dates.push(cursor.toISOString().slice(0, 10))
-    cursor.setDate(cursor.getDate() + 1)
+    cursor.setUTCDate(cursor.getUTCDate() + 1)
   }
   return dates
 }
+
+// The rows as last loaded / saved, to ask before a month switch or leaving
+// the page throws away edits.
+const savedRowsJson = ref('')
+function rowsJson() {
+  return JSON.stringify(dayRows.value.map((row) => [
+    row.workDate, row.availability, row.startTime, row.endTime, row.crossesMidnight, row.note,
+  ]))
+}
+const rowsDirty = computed(() => savedRowsJson.value !== '' && rowsJson() !== savedRowsJson.value)
+useUnsavedChangesGuard(() => rowsDirty.value)
 
 async function loadPeriods() {
   if (!auth.branchId) return
@@ -87,6 +106,7 @@ async function loadAvailability() {
         note: found?.note ?? '',
       }
     })
+    savedRowsJson.value = rowsJson()
   } finally {
     loading.value = false
   }
@@ -96,7 +116,16 @@ onMounted(async () => {
   await loadPeriods()
   await loadAvailability()
 })
-watch(selectedMonth, loadAvailability)
+let revertingMonth = false
+watch(selectedMonth, async (_next, previous) => {
+  if (revertingMonth) { revertingMonth = false; return }
+  if (rowsDirty.value && !(await confirmDiscardChanges())) {
+    revertingMonth = true
+    selectedMonth.value = previous
+    return
+  }
+  await loadAvailability()
+})
 
 function weekdayLabel(dateStr: string) {
   const names = t('common.weekdayShort').split(',')
@@ -125,6 +154,7 @@ async function handleSaveAll() {
     for (const row of dayRows.value) {
       await saveRow(row)
     }
+    savedRowsJson.value = rowsJson()
     ElMessage.success(t('common.savedSuccess'))
   } finally {
     saving.value = false

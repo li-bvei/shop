@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { digitsOnly } from '@/utils/numericInput'
+import { birthdayDaysInMonth } from '@/utils/birthday'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ApiError } from '@/api/http'
@@ -44,7 +46,10 @@ const errorMsg = ref('')
 const pickerOptions = ref<RecoveryOption[] | null>(null)
 
 const months = Array.from({ length: 12 }, (_, i) => i + 1)
-const days = Array.from({ length: 31 }, (_, i) => i + 1)
+const days = computed(() => Array.from({ length: birthdayDaysInMonth(form.birthdayMonth) }, (_, i) => i + 1))
+watch(() => form.birthdayMonth, () => {
+  if (Number(form.birthdayDay) > days.value.length) form.birthdayDay = ''
+})
 
 const birthdayMd = computed(() =>
   form.birthdayMonth && form.birthdayDay
@@ -56,6 +61,15 @@ const phoneOk = computed(() => form.phone.trim().length >= 10)
 const canSubmit = computed(() => {
   if (submitting.value || !phoneOk.value || !birthdayMd.value) return false
   return mode.value === 'pin' ? /^\d{6}$/.test(form.pin) : true
+})
+
+// Shown under the greyed-out button, so it's clear what's still missing.
+const missingItems = computed(() => {
+  const items: string[] = []
+  if (!phoneOk.value) items.push(t('guest.phone'))
+  if (!birthdayMd.value) items.push(t('guest.birthday'))
+  if (mode.value === 'pin' && !/^\d{6}$/.test(form.pin)) items.push(t('guest.pinSixDigits'))
+  return items
 })
 
 const orgName = (o: RecoveryOption) => {
@@ -97,7 +111,13 @@ async function run(org?: string) {
   } catch (err) {
     if (err instanceof ApiError) {
       const body = JSON.stringify(err.body)
+      // "Wrong PIN" only when the server actually said so — a throttle, a
+      // malformed phone number or a server error used to read as a wrong
+      // PIN too, and the customer kept retrying into the lock-out.
       if (body.includes('pin-recovery-locked')) errorMsg.value = t('guest.errPinLocked')
+      else if (err.status === 429) errorMsg.value = t('guest.errTooManyTries')
+      else if (body.includes('phone-invalid')) errorMsg.value = t('guest.errPhone')
+      else if (err.status >= 500) errorMsg.value = t('guest.errGeneric')
       else if (mode.value === 'pin') errorMsg.value = t('guest.errPinWrong')
       else errorMsg.value = t('guest.loginFailed')
     } else {
@@ -171,13 +191,13 @@ function submit() {
         <div class="g-field">
           <span class="g-field-label">{{ t('guest.birthday') }}</span>
           <div class="g-date-row">
-            <select v-model="form.birthdayMonth" class="g-select">
-              <option value="">{{ t('guest.month') }}</option>
+            <select v-model="form.birthdayMonth" class="g-select" :aria-label="t('guest.month')">
+              <option value="">--</option>
               <option v-for="m in months" :key="m" :value="m">{{ m }}</option>
             </select>
             <span>{{ t('guest.month') }}</span>
-            <select v-model="form.birthdayDay" class="g-select">
-              <option value="">{{ t('guest.day') }}</option>
+            <select v-model="form.birthdayDay" class="g-select" :aria-label="t('guest.day')">
+              <option value="">--</option>
               <option v-for="dd in days" :key="dd" :value="dd">{{ dd }}</option>
             </select>
             <span>{{ t('guest.day') }}</span>
@@ -194,7 +214,7 @@ function submit() {
             autocomplete="off"
             maxlength="6"
             :placeholder="t('guest.pinPlaceholder')"
-            @input="form.pin = form.pin.replace(/\D/g, '').slice(0, 6)"
+            @input="form.pin = digitsOnly(form.pin, 6)"
           />
         </label>
 
@@ -205,6 +225,9 @@ function submit() {
         <button type="submit" class="g-btn-primary" :disabled="!canSubmit">
           {{ submitting ? t('guest.submitting') : mode === 'pin' ? t('guest.pinRecoverSubmit') : t('guest.loginSubmit') }}
         </button>
+        <p v-if="!submitting && missingItems.length" class="g-hint g-missing" aria-live="polite">
+          {{ t('guest.stillNeeded', { items: missingItems.join('、') }) }}
+        </p>
       </form>
     </template>
   </div>

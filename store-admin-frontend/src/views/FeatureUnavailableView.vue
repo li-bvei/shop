@@ -2,12 +2,11 @@
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { useAuthStore } from '@/stores/auth'
+import { homeRoute } from '@/router'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const auth = useAuthStore()
 
 const moduleKey = computed(() => String(route.query.m ?? ''))
 const moduleName = computed(() =>
@@ -15,7 +14,7 @@ const moduleName = computed(() =>
 )
 
 function goHome() {
-  router.push({ name: auth.role === 'staff' ? 'my-availability' : 'dashboard' })
+  router.push(homeRoute())
 }
 </script>
 

@@ -83,7 +83,12 @@ const { navItems, systemItems } = useNavItems()
   border-right: 1px solid var(--border);
   padding: 20px 12px;
   transition: background-color 0.25s ease;
-  height: 100%;
+  /* Stays put while a long page scrolls (it used to scroll away with it);
+     a menu taller than the window scrolls on its own. */
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
 }
 
 .brand {
@@ -160,6 +165,7 @@ const { navItems, systemItems } = useNavItems()
     top: 0;
     left: 0;
     bottom: 0;
+    height: auto;
     width: 260px;
     z-index: 100;
     overflow-y: auto;

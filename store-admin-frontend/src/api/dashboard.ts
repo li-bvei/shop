@@ -12,13 +12,14 @@ export interface BranchRevenue {
 
 export interface DashboardSummary {
   todayRevenue: number
-  todayRevenueDeltaPct: number
+  /** null when the day (or month) before has nothing to compare against */
+  todayRevenueDeltaPct: number | null
   customerCount: number
   customerCountDelta: number
   avgSpend: number
-  avgSpendDeltaPct: number
+  avgSpendDeltaPct: number | null
   monthlyPurchasing: number
-  monthlyPurchasingDeltaPct: number
+  monthlyPurchasingDeltaPct: number | null
   revenueTrend: DailyRevenuePoint[]
   branchRevenueToday: BranchRevenue[]
 }

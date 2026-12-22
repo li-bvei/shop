@@ -26,6 +26,8 @@ import {
   type ActualWorkRecord, type AttendanceChangeLogEntry, type AttendanceCorrection,
 } from '@/api/scheduling'
 import { fetchAllStaff, fetchStaffByBranch, type StaffMember } from '@/api/staff'
+import { apiErrorText } from '@/api/http'
+import { staffDisplayName } from '@/utils/staffNames'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
@@ -61,7 +63,7 @@ const monthRange = computed(() => {
 const effectiveBranchId = computed(() => (isAdmin.value ? selectedBranchId.value : (auth.branchId ?? '')))
 
 function employeeName(id: string) {
-  return staff.value.find((s) => s.id === id)?.name ?? id
+  return staffDisplayName(staff.value, id, t('staff.statusInactive'))
 }
 
 function branchName(id: string) {
@@ -79,7 +81,7 @@ async function load() {
         exception: exceptionOnly.value ? true : undefined,
       }),
       fetchAttendanceCorrections({ branchId, status: 'pending' }),
-      branchId ? fetchStaffByBranch(branchId) : fetchAllStaff(),
+      branchId ? fetchStaffByBranch(branchId, { includeInactive: true }) : fetchAllStaff(),
     ])
     records.value = recordRows
     corrections.value = correctionRows
@@ -134,20 +136,45 @@ async function toggleLock(row: ActualWorkRecord) {
 
 // --- Correction requests --------------------------------------------------
 
+// The request being decided — a double click used to send the decision twice.
+const decidingId = ref<string | null>(null)
+
 async function approve(correction: AttendanceCorrection) {
-  await approveAttendanceCorrection(correction.id)
-  ElMessage.success(t('attendance.correctionApproved'))
-  await load()
+  if (decidingId.value) return
+  decidingId.value = correction.id
+  try {
+    await approveAttendanceCorrection(correction.id)
+    ElMessage.success(t('attendance.correctionApproved'))
+    await load()
+  } catch (err) {
+    ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  } finally {
+    decidingId.value = null
+  }
 }
 
 async function reject(correction: AttendanceCorrection) {
-  const { value } = await ElMessageBox.prompt(
-    t('attendance.rejectReasonPrompt'), t('attendance.reject'),
-    { inputValidator: (v) => !!v?.trim() || t('attendance.rejectReasonRequired') },
-  )
-  await rejectAttendanceCorrection(correction.id, value)
-  ElMessage.success(t('attendance.correctionRejected'))
-  await load()
+  if (decidingId.value) return
+  let reason: string
+  try {
+    const { value } = await ElMessageBox.prompt(
+      t('attendance.rejectReasonPrompt'), t('attendance.reject'),
+      { inputValidator: (v) => !!v?.trim() || t('attendance.rejectReasonRequired') },
+    )
+    reason = value
+  } catch {
+    return
+  }
+  decidingId.value = correction.id
+  try {
+    await rejectAttendanceCorrection(correction.id, reason)
+    ElMessage.success(t('attendance.correctionRejected'))
+    await load()
+  } catch (err) {
+    ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  } finally {
+    decidingId.value = null
+  }
 }
 
 // --- Change log -----------------------------------------------------------
@@ -173,9 +200,20 @@ function changedFields(entry: AttendanceChangeLogEntry) {
     .map((key) => ({
       key,
       label: t(`attendance.field.${key}`, key),
-      from: before[key] ?? '—',
-      to: after[key] ?? '—',
+      from: logValue(key, before[key]),
+      to: logValue(key, after[key]),
     }))
+}
+
+/** A stored value as a person reads it — the log used to show raw
+ * true/false, "manager_confirmed" and "09:00:00". */
+function logValue(key: string, value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—'
+  if (typeof value === 'boolean') return value ? t('attendance.valueYes') : t('attendance.valueNo')
+  if (key === 'status') return t(`attendance.recordStatus.${value}`, String(value))
+  if (key === 'source') return t(`attendance.recordSource.${value}`, String(value))
+  if (typeof value === 'string' && /^\d{2}:\d{2}:\d{2}$/.test(value)) return value.slice(0, 5)
+  return String(value)
 }
 
 // --- Export ---------------------------------------------------------------
@@ -249,7 +287,7 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
         </el-select>
         <span v-else class="branch-badge">{{ branchName(auth.branchId ?? '') }}</span>
         <el-select v-model="employeeFilter" :placeholder="t('attendance.allEmployees')" clearable class="filter-field">
-          <el-option v-for="s in staff" :key="s.id" :value="s.id" :label="s.name" />
+          <el-option v-for="s in staff" :key="s.id" :value="s.id" :label="employeeName(s.id)" />
         </el-select>
         <el-checkbox v-model="exceptionOnly" border class="exception-toggle">
           {{ t('attendance.exceptionsOnly') }}
@@ -277,13 +315,21 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
           </div>
           <div class="correction-detail">
             <template v-if="c.requestedAbsent">{{ t('attendance.requestAbsent') }}</template>
-            <template v-else>{{ c.requestedStart ?? '—' }} – {{ c.requestedEnd ?? '—' }}</template>
+            <!-- Everything the approver is agreeing to: the times (with 翌 for
+                 an end after midnight) and the break, not just the span. -->
+            <template v-else>
+              {{ c.requestedStart?.slice(0, 5) ?? '—' }} –
+              {{ c.requestedEnd && c.requestedCrossesMidnight ? t('scheduling.nextDayPrefix') : '' }}{{ c.requestedEnd?.slice(0, 5) ?? '—' }}
+              <template v-if="c.requestedBreakMinutes !== null">
+                · {{ t('scheduling.breakShort', { minutes: c.requestedBreakMinutes }) }}
+              </template>
+            </template>
           </div>
           <div class="correction-reason">{{ c.reason }}</div>
         </div>
         <div class="correction-actions">
-          <el-button size="small" type="success" plain @click="approve(c)">{{ t('attendance.approve') }}</el-button>
-          <el-button size="small" type="danger" plain @click="reject(c)">{{ t('attendance.reject') }}</el-button>
+          <el-button size="small" type="success" plain :loading="decidingId === c.id" :disabled="!!decidingId" @click="approve(c)">{{ t('attendance.approve') }}</el-button>
+          <el-button size="small" type="danger" plain :disabled="!!decidingId" @click="reject(c)">{{ t('attendance.reject') }}</el-button>
         </div>
       </div>
     </div>
@@ -405,7 +451,7 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
       <div v-for="entry in logEntries" :key="entry.id" class="log-entry">
         <div class="log-head">
           <span class="log-source">{{ t(`attendance.changeSource.${entry.source}`) }}</span>
-          <span class="log-meta">{{ entry.changedByName || t('attendance.systemActor') }}　{{ new Date(entry.changedAt).toLocaleString() }}</span>
+          <span class="log-meta">{{ entry.changedByName || t('attendance.systemActor') }}　{{ new Date(entry.changedAt).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' }) }}</span>
         </div>
         <div v-for="change in changedFields(entry)" :key="change.key" class="log-change">
           <span class="log-field">{{ change.label }}</span>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NumberInput from '@/components/NumberInput.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
@@ -120,8 +121,17 @@ const checkinRewardLabel = computed<string>({
 })
 const rewardTypeOptions = ['drink', 'dessert', 'side_dish'] as const
 
+// Point figures the server needs (it has no "empty" for them): a cleared
+// field is caught here instead of failing on save.
+const requiredNumber = () => [{ required: true, message: t('promotions.validateNumber'), trigger: 'change' }]
+
 const campaignRules = computed<FormRules>(() => ({
   name: [{ required: true, message: t('promotions.validateName'), trigger: 'blur' }],
+  pointsPer1000yen: requiredNumber(),
+  pointsExpireMonths: requiredNumber(),
+  pointsPerDraw: requiredNumber(),
+  pointsPerVoucher: requiredNumber(),
+  voucherYenPerUnit: requiredNumber(),
   branchId: isAdmin.value
     ? [{ required: true, message: t('promotions.validateBranch'), trigger: 'change' }]
     : [],
@@ -417,7 +427,15 @@ function applyRecordFilters() {
 }
 
 watch(recordPage, loadRecords)
-watch([recordCampaignId, recordKind], applyRecordFilters)
+watch([recordCampaignId, recordKind], ([, kind], [, previousKind]) => {
+  // Each record type has its own status values (accepted / won / redeemed…),
+  // so one carried over to another type matched nothing: an empty table.
+  if (kind !== previousKind) {
+    recordStatus.value = ''
+    recordDate.value = ''
+  }
+  applyRecordFilters()
+})
 function preferredCampaignId() {
   return (campaigns.value.find((c) => c.status === 'active') ?? campaigns.value[0])?.id ?? ''
 }
@@ -453,7 +471,7 @@ async function handleVoid(row: SpendVerification) {
 // ===== shared ============================================================
 
 function errText(err: unknown) {
-  if (err instanceof ApiError) return err.messages()[0] || t('common.unexpectedError')
+  if (err instanceof ApiError) return err.displayMessages()[0] || t('common.unexpectedError')
   return t('common.unexpectedError')
 }
 
@@ -562,7 +580,7 @@ onMounted(async () => {
             <template #default="{ row }">{{ row.name || '—' }}</template>
           </el-table-column>
           <el-table-column prop="phone" :label="t('promotions.phone')" min-width="130" />
-          <el-table-column :label="t('promotions.points')" width="90">
+          <el-table-column :label="t('promotions.points')" width="90" align="right">
             <template #default="{ row }">{{ row.pointsBalance.toLocaleString('ja-JP') }}</template>
           </el-table-column>
           <el-table-column :label="t('promotions.stamps')" width="80">
@@ -659,7 +677,7 @@ onMounted(async () => {
               {{ row.customerDeleted ? t('promotions.customerErased') : (row.customerName || row.customerPhone || '—') }}
             </template>
           </el-table-column>
-          <el-table-column :label="t('promotions.amount')" width="110">
+          <el-table-column :label="t('promotions.amount')" width="110" align="right">
             <template #default="{ row }">¥{{ row.amountYen.toLocaleString('ja-JP') }}</template>
           </el-table-column>
           <el-table-column :label="t('promotions.pointsGranted')" width="90">
@@ -792,8 +810,9 @@ onMounted(async () => {
     </div>
 
     <!-- ============ Campaign dialog ============ -->
-    <el-dialog
+    <el-dialog @closed="campaignFormRef?.clearValidate()"
       v-model="campaignDialog"
+      :close-on-click-modal="false"
       :title="editingCampaignId ? t('promotions.editCampaign') : t('promotions.newCampaign')"
       width="560px"
     >
@@ -867,7 +886,7 @@ onMounted(async () => {
             />
           </el-form-item>
           <el-form-item :label="t('promotions.priority')">
-            <el-input v-model.number="campaignForm.priority" type="number" min="0" />
+            <NumberInput v-model="campaignForm.priority" />
             <span class="field-hint">{{ t('promotions.priorityHint') }}</span>
           </el-form-item>
 
@@ -892,31 +911,57 @@ onMounted(async () => {
               </el-select>
             </el-form-item>
             <el-form-item :label="t('promotions.checkinRewardExpiresDays')">
-              <el-input v-model.number="campaignForm.checkinRewardExpiresAfterDays" type="number" min="1" />
+              <NumberInput v-model="campaignForm.checkinRewardExpiresAfterDays" />
             </el-form-item>
             <el-form-item :label="t('promotions.checkinRewardLabel')" class="span-2">
               <el-input v-model="checkinRewardLabel" :placeholder="t('promotions.checkinRewardLabelPlaceholder')" />
             </el-form-item>
           </template>
 
-          <el-form-item :label="t('promotions.earnRateLabel')">
-            <el-input v-model.number="campaignForm.pointsPer1000yen" type="number" />
+          <el-form-item :label="t('promotions.earnRateLabel')" prop="pointsPer1000yen">
+            <NumberInput v-model="campaignForm.pointsPer1000yen" />
           </el-form-item>
           <el-form-item :label="t('promotions.stampTargetLabel')">
-            <el-input
-              v-model.number="campaignForm.stampTarget"
-              type="number"
+            <NumberInput
+              v-model="campaignForm.stampTarget"
               :placeholder="t('promotions.stampDisabled')"
             />
           </el-form-item>
-          <el-form-item :label="t('promotions.pointsExpireMonths')">
-            <el-input v-model.number="campaignForm.pointsExpireMonths" type="number" />
+          <el-form-item :label="t('promotions.pointsExpireMonths')" prop="pointsExpireMonths">
+            <NumberInput v-model="campaignForm.pointsExpireMonths" />
+          </el-form-item>
+          <!-- These three were saved with every campaign but had no field, so
+               they could not be changed from their defaults. -->
+          <el-form-item :label="t('promotions.pointsPerDrawLabel')" prop="pointsPerDraw">
+            <NumberInput v-model="campaignForm.pointsPerDraw" />
+          </el-form-item>
+          <el-form-item :label="t('promotions.pointsPerVoucherLabel')" prop="pointsPerVoucher">
+            <NumberInput v-model="campaignForm.pointsPerVoucher" />
+          </el-form-item>
+          <el-form-item :label="t('promotions.voucherYenPerUnitLabel')" prop="voucherYenPerUnit">
+            <NumberInput v-model="campaignForm.voucherYenPerUnit" prefix="¥" />
           </el-form-item>
           <el-form-item :label="t('promotions.maxDrawsPerDay')">
-            <el-input v-model.number="campaignForm.maxDrawsPerCustomerPerDay" type="number" />
+            <NumberInput v-model="campaignForm.maxDrawsPerCustomerPerDay" />
+          </el-form-item>
+          <!-- Draws per qualifying checkout only apply above a spend threshold.
+               With no field for the threshold it stayed empty, so this
+               setting never did anything. -->
+          <el-form-item :label="t('promotions.directDrawThresholdLabel')">
+            <NumberInput
+              v-model="campaignForm.directDrawThresholdYen"
+              prefix="¥"
+              :placeholder="t('promotions.directDrawThresholdOff')"
+            />
           </el-form-item>
           <el-form-item :label="t('promotions.maxDrawsPerVerification')">
-            <el-input v-model.number="campaignForm.maxDrawsPerVerification" type="number" />
+            <NumberInput
+              v-model="campaignForm.maxDrawsPerVerification"
+              :disabled="campaignForm.directDrawThresholdYen == null"
+            />
+            <span v-if="campaignForm.directDrawThresholdYen == null" class="field-hint">
+              {{ t('promotions.maxDrawsNeedsThreshold') }}
+            </span>
           </el-form-item>
         </div>
         <p class="phase-note">{{ t('promotions.phase2Note') }}</p>
@@ -972,7 +1017,8 @@ onMounted(async () => {
 
         <div v-if="isAdmin" class="detail-actions">
           <el-button size="small" @click="openAdjust">{{ t('promotions.adjustPoints') }}</el-button>
-          <el-button size="small" type="danger" :icon="Delete" @click="removeCustomer">
+          <!-- Kept away from 手動調整: the two used to sit side by side. -->
+          <el-button size="small" type="danger" plain :icon="Delete" class="detail-delete" @click="removeCustomer">
             {{ t('promotions.deleteCustomer') }}
           </el-button>
         </div>
@@ -993,10 +1039,10 @@ onMounted(async () => {
     </el-drawer>
 
     <!-- ============ Adjust points dialog ============ -->
-    <el-dialog v-model="adjustDialog" :title="t('promotions.adjustPoints')" width="420px">
+    <el-dialog v-model="adjustDialog" :close-on-click-modal="false" :title="t('promotions.adjustPoints')" width="420px">
       <el-form label-position="top">
         <el-form-item :label="t('promotions.adjustDelta')">
-          <el-input v-model.number="adjustForm.delta" type="number" :placeholder="t('promotions.adjustDeltaHint')" />
+          <NumberInput v-model="adjustForm.delta" negative :placeholder="t('promotions.adjustDeltaHint')" />
         </el-form-item>
         <el-form-item :label="t('promotions.adjustNote')">
           <el-input v-model="adjustForm.note" type="textarea" :rows="2" />
@@ -1023,6 +1069,8 @@ onMounted(async () => {
 
 .card {
   background: var(--surface);
+  /* fixed 操作 columns of tables on this card (element-overrides.css) */
+  --table-fixed-bg: var(--surface);
   border-radius: var(--radius-md);
   padding: 20px 22px;
   box-shadow: var(--shadow-soft);
@@ -1187,6 +1235,10 @@ onMounted(async () => {
   display: flex;
   gap: 8px;
   margin-bottom: 16px;
+}
+
+.detail-delete {
+  margin-left: auto;
 }
 
 .detail-section {

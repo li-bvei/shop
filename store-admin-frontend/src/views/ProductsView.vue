@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { apiErrorText } from '@/api/http'
 import { onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules, type InputInstance } from 'element-plus'
@@ -11,6 +12,7 @@ import {
   type Product,
 } from '@/api/products'
 import { formatCurrency } from '@/utils/format'
+import { toHalfWidth } from '@/utils/numericInput'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 
 const { t } = useI18n()
@@ -32,7 +34,7 @@ const form = reactive({
   janCode: '',
   name: '',
   category: '',
-  unit: '个',
+  unit: t('products.defaultUnit'),
   sellingPrice: 0,
   costPrice: null as number | null,
   lowStockThreshold: null as number | null,
@@ -68,7 +70,7 @@ function resetForm() {
   form.janCode = ''
   form.name = ''
   form.category = ''
-  form.unit = '个'
+  form.unit = t('products.defaultUnit')
   form.sellingPrice = 0
   form.costPrice = null
   form.lowStockThreshold = null
@@ -101,6 +103,9 @@ async function handleSubmit() {
   if (!formRef.value) return
   await formRef.value.validate(async (valid) => {
     if (!valid) return
+    // A barcode scanner typing with the IME on yields full-width digits;
+    // stored like that, the code would never match a later scan.
+    form.janCode = toHalfWidth(form.janCode).trim()
     submitting.value = true
     try {
       if (editingId.value) {
@@ -124,12 +129,19 @@ async function handleDelete(row: Product) {
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),
     })
-    await deleteProduct(row.id)
-    ElMessage.success(t('common.deletedSuccess'))
-    await refreshSilently()
   } catch {
-    // cancelled
+    return // cancelled
   }
+  try {
+    await deleteProduct(row.id)
+  } catch (err) {
+    // Still referenced elsewhere (PROTECT) or the request failed — say so
+    // instead of looking as if the click did nothing.
+    ElMessage.error(apiErrorText(err, 'common.deleteFailed'))
+    return
+  }
+  ElMessage.success(t('common.deletedSuccess'))
+  await refreshSilently()
 }
 </script>
 
@@ -155,7 +167,7 @@ async function handleDelete(row: Product) {
         <el-table-column prop="name" :label="t('products.name')" min-width="160" />
         <el-table-column prop="category" :label="t('products.category')" width="110" />
         <el-table-column prop="unit" :label="t('products.unit')" width="80" />
-        <el-table-column :label="t('products.sellingPrice')" width="110">
+        <el-table-column :label="t('products.sellingPrice')" width="110" align="right">
           <template #default="{ row }">{{ formatCurrency(row.sellingPrice) }}</template>
         </el-table-column>
         <el-table-column :label="t('products.lowStockThreshold')" width="110">
@@ -168,7 +180,7 @@ async function handleDelete(row: Product) {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="110">
+        <el-table-column :label="t('common.actions')" width="110" fixed="right">
           <template #default="{ row }">
             <el-button circle text :icon="Edit" size="small" @click="openEdit(row)" />
             <el-button circle text :icon="Delete" size="small" @click="handleDelete(row)" />
@@ -177,8 +189,9 @@ async function handleDelete(row: Product) {
       </el-table>
     </div>
 
-    <el-dialog
+    <el-dialog @closed="formRef?.clearValidate()"
       v-model="dialogVisible"
+      :close-on-click-modal="false"
       :title="editingId ? t('products.edit') : t('products.add')"
       width="480px"
     >

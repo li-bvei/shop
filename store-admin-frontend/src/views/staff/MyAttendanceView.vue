@@ -18,7 +18,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Clock, Coffee, SwitchButton, VideoPlay } from '@element-plus/icons-vue'
 
 import {
@@ -98,6 +98,20 @@ const statusText = computed(() => {
 })
 
 async function punch(kind: PunchKind) {
+  if (punching.value) return
+  // 退勤 sits right next to 休憩終了 and ends the day: a slip used to need a
+  // correction request to undo, so it asks first. The others stay one tap.
+  if (kind === 'clock_out') {
+    try {
+      await ElMessageBox.confirm(t('attendance.clockOutConfirm'), t('attendance.clockOut'), {
+        type: 'warning',
+        confirmButtonText: t('attendance.clockOut'),
+        cancelButtonText: t('common.cancel'),
+      })
+    } catch {
+      return
+    }
+  }
   punching.value = kind
   try {
     await createAttendancePunch(kind)
@@ -255,7 +269,7 @@ function recordStatusTagType(status: string) {
         <el-table-column :label="t('attendance.breakMinutes')" width="100">
           <template #default="{ row }">{{ row.actualBreakMinutes }}{{ t('common.minutes') }}</template>
         </el-table-column>
-        <el-table-column :label="t('scheduling.workedHours')" width="100">
+        <el-table-column :label="t('scheduling.workedHours')" width="100" align="right">
           <template #default="{ row }">{{ row.actualEnd ? formatHours(row.workedMinutes) : '—' }}</template>
         </el-table-column>
         <el-table-column :label="t('attendance.deviation')" min-width="150">
@@ -355,7 +369,7 @@ function recordStatusTagType(status: string) {
       <p v-if="!corrections.length" class="empty-hint">{{ t('attendance.noCorrections') }}</p>
     </div>
 
-    <el-dialog v-model="correctionVisible" :title="t('attendance.requestCorrection')" class="correction-dialog">
+    <el-dialog v-model="correctionVisible" :close-on-click-modal="false" :title="t('attendance.requestCorrection')" class="correction-dialog">
       <el-form label-position="top">
         <el-form-item :label="t('scheduling.workDate')">
           <el-date-picker v-model="correctionForm.workDate" type="date" value-format="YYYY-MM-DD" :clearable="false" style="width: 100%" />

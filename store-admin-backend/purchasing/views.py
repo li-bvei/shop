@@ -63,6 +63,9 @@ class SupplierViewSet(viewsets.ModelViewSet):
         return {
             **context, 'payable_month': month, 'payable_branch_id': branch_id, 'payable_overrides': overrides,
             'branch_payables': self._branch_payables(month),
+            # The breakdown covers every branch only for an admin; a branch
+            # account's is empty, so its total must not be built from it.
+            'branch_payables_complete': self.request.user.role == self.request.user.Role.ADMIN,
         }
 
     def _branch_payables(self, month):
@@ -172,7 +175,9 @@ class PurchaseRecordViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
         if 'id' not in order_by and '-id' not in order_by:
             queryset = queryset.order_by(*order_by, '-id')
         price_change = self.request.query_params.get('price_change')
-        if price_change and self.action == 'list':
+        # month_total too, so the total above the table adds up exactly the
+        # rows the table shows.
+        if price_change and self.action in ('list', 'month_total'):
             if price_change not in ('up', 'down'):
                 raise ValidationError({'price_change': ["Must be 'up' or 'down'."]})
             if not self.request.query_params.get('month'):

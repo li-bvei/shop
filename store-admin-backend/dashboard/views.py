@@ -15,8 +15,10 @@ from .analysis import build_monthly_analysis, build_yearly_analysis
 
 
 def _pct_delta(curr, prev):
+    # None, not 0.0, when there is nothing to compare against — the card
+    # showed a green "↑ 0%" for a day with no report the day before.
     if not prev:
-        return 0.0
+        return None
     return round((curr - prev) / prev * 100, 1)
 
 

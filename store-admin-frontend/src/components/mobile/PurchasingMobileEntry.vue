@@ -10,7 +10,8 @@ import {
 } from '@/api/purchasing'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
-import { branchDisplayName, currentMonthJst, formatCurrency, todayJst } from '@/utils/format'
+import { branchDisplayName, currentMonthJst, formatCurrency, formatMonthKanji, todayJst } from '@/utils/format'
+import { useTodayJst } from '@/composables/useTodayJst'
 import { buildPurchasePayload, validatePurchaseRow, type PurchaseEntryRow } from '@/utils/purchaseEntry'
 import MobileSheet from '@/components/mobile/MobileSheet.vue'
 import PurchaseEntryFields from '@/components/mobile/PurchaseEntryFields.vue'
@@ -33,6 +34,15 @@ const suppliers = ref<Supplier[]>([])
 const records = ref<PurchaseRecord[]>([])
 const totalCount = ref(0)
 const monthTotal = ref(0)
+// The filters the total was summed under, for its label (it always said 今月).
+const totalScope = ref({ month: currentMonthJst(), narrowed: false })
+const totalLabel = computed(() => {
+  const { month, narrowed } = totalScope.value
+  const period = !month
+    ? t('purchasing.allPeriods')
+    : month === currentMonthJst() ? t('purchasing.thisMonth') : formatMonthKanji(month)
+  return t(narrowed ? 'purchasing.periodTotalFiltered' : 'purchasing.periodTotal', { period })
+})
 const page = ref(1)
 const loading = ref(false)
 
@@ -67,6 +77,10 @@ function query(pageNo: number) {
 let loadSeq = 0
 async function load(reset = true) {
   const seq = ++loadSeq
+  const scope = {
+    month: filters.month,
+    narrowed: !!(filters.supplierId || filters.itemName.trim() || filters.priceChange || (isAdmin.value && filters.branchId)),
+  }
   loading.value = true
   try {
     if (reset) page.value = 1
@@ -76,6 +90,7 @@ async function load(reset = true) {
         ? fetchPurchaseMonthTotal({
           branchId: filters.branchId || undefined, supplierId: filters.supplierId || undefined,
           month: filters.month || undefined, itemName: filters.itemName.trim() || undefined,
+          priceChange: filters.priceChange || undefined,
         })
         : Promise.resolve(monthTotal.value),
     ])
@@ -83,6 +98,7 @@ async function load(reset = true) {
     records.value = reset ? result.results : [...records.value, ...result.results]
     totalCount.value = result.count
     monthTotal.value = total
+    if (reset) totalScope.value = scope
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -113,6 +129,10 @@ function branchName(id: string) { return branchDisplayName(branchStore.list.find
 // ---- new entry ("save and continue") ---------------------------------------
 const row = ref<PurchaseEntryRow>({
   date: todayJst(), branchId: auth.branchId ?? '', supplierId: '', itemName: '', quantity: 1, unitPrice: 0, note: '',
+})
+// Follows the calendar on a page left open past midnight, unless a date was picked.
+useTodayJst((previous, next) => {
+  if (row.value.date === previous) row.value.date = next
 })
 const fields = ref<InstanceType<typeof PurchaseEntryFields>>()
 const saving = ref(false)
@@ -220,7 +240,7 @@ async function openHistory(record: PurchaseRecord) {
   <div class="pme">
     <header class="pme-head">
       <h1 class="pme-title">{{ t('purchasing.pageTitle') }}</h1>
-      <p class="pme-total">{{ t('purchasing.monthTotal') }}<strong>{{ formatCurrency(monthTotal) }}</strong></p>
+      <p class="pme-total">{{ totalLabel }}<strong>{{ formatCurrency(monthTotal) }}</strong></p>
     </header>
 
     <section v-if="!isAdmin" class="pme-card" aria-labelledby="pme-new">

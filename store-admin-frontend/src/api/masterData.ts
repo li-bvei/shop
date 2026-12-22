@@ -41,8 +41,10 @@ export async function deleteBranch(id: string): Promise<void> {
   try {
     await http.delete(`/branches/${id}/`)
   } catch (err) {
-    if (err instanceof ApiError && err.messages().some((m) => m.includes('branch-has-accounts'))) {
-      throw new Error('branch-has-accounts')
+    if (err instanceof ApiError) {
+      const msgs = err.messages()
+      if (msgs.some((m) => m.includes('branch-has-accounts'))) throw new Error('branch-has-accounts')
+      if (msgs.some((m) => m.includes('branch-has-data'))) throw new Error('branch-has-data')
     }
     throw err
   }

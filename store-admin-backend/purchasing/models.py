@@ -1,3 +1,5 @@
+from decimal import ROUND_HALF_UP, Decimal
+
 from django.db import models
 
 from .utils import normalize_item_name
@@ -99,6 +101,9 @@ class PurchaseRecord(models.Model):
     def save(self, *args, **kwargs):
         # Amount and the normalized item name are always derived
         # server-side — never trust a client-supplied value for either.
-        self.amount = self.quantity * self.unit_price
+        # Whole yen, rounded half up (四捨五入) — the same rule the entry
+        # screen's preview uses. Left to the DecimalField it was rounded
+        # half-to-even on save, so 2.5 yen became 2 while the preview said 3.
+        self.amount = (Decimal(self.quantity) * Decimal(self.unit_price)).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
         self.item_name_normalized = normalize_item_name(self.item_name)
         super().save(*args, **kwargs)

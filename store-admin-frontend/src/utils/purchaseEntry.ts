@@ -35,7 +35,12 @@ export function buildPurchasePayload(row: PurchaseEntryRow) {
   }
 }
 
-/** The on-screen 金額 preview; the server computes the stored amount itself. */
+/** The on-screen 金額 preview, computed the way the server stores it
+ * (purchasing/models.py): quantity to 2 decimals × yen unit price, rounded
+ * half up to whole yen. In integer hundredths, so 1.1 × 3 is 3, not
+ * 3.3000000000000003. */
 export function purchaseAmountPreview(row: Pick<PurchaseEntryRow, 'quantity' | 'unitPrice'>) {
-  return row.quantity * row.unitPrice
+  const quantityHundredths = Math.round((Number(row.quantity) || 0) * 100)
+  const unitPrice = Math.round(Number(row.unitPrice) || 0)
+  return Math.round((quantityHundredths * unitPrice) / 100)
 }

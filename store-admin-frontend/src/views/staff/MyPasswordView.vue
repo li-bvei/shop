@@ -3,6 +3,7 @@ import { computed, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { changeOwnPassword } from '@/api/accounts'
+import { apiErrorText } from '@/api/http'
 
 const { t } = useI18n()
 
@@ -13,7 +14,8 @@ const passwordRules = computed<FormRules>(() => ({
   oldPassword: [{ required: true, message: t('settings.validateOldPassword'), trigger: 'blur' }],
   newPassword: [
     { required: true, message: t('settings.validateNewPassword'), trigger: 'blur' },
-    { min: 6, message: t('settings.validatePasswordLength'), trigger: 'blur' },
+    // Same minimum as the server (AUTH_PASSWORD_VALIDATORS: 10).
+    { min: 10, message: t('settings.validatePasswordLength'), trigger: 'blur' },
   ],
   confirmPassword: [
     { required: true, message: t('settings.validateConfirmPassword'), trigger: 'blur' },
@@ -41,6 +43,9 @@ async function handleChangePassword() {
     } catch (err) {
       if (err instanceof Error && err.message === 'invalid-old-password') {
         ElMessage.error(t('settings.invalidOldPassword'))
+      } else {
+        // e.g. a too-common or all-numeric new password — show why.
+        ElMessage.error(apiErrorText(err, 'common.saveFailed'))
       }
     } finally {
       passwordSubmitting.value = false

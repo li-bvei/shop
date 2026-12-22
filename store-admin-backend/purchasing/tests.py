@@ -19,6 +19,16 @@ class AmountCalculationTests(ApiTestCase):
         self.assertEqual(resp.status_code, 201)
         self.assertEqual(float(resp.data['amount']), 450.0)
 
+    def test_amount_rounds_half_up_to_whole_yen(self):
+        # 2.5 yen used to be stored as 2 (half-to-even) while the entry
+        # screen previewed 3.
+        supplier = Supplier.objects.create(organization=self.org, name='测试供应商')
+        record = PurchaseRecord.objects.create(
+            branch=self.branch_a, date='2026-01-01', supplier=supplier,
+            item_name='x', quantity='0.5', unit_price=5,
+        )
+        self.assertEqual(record.amount, 3)
+
     def test_amount_recomputed_on_update(self):
         supplier = Supplier.objects.create(organization=self.org, name='测试供应商')
         record = PurchaseRecord.objects.create(
@@ -103,6 +113,20 @@ class SupplierMonthlyPayableOverrideTests(ApiTestCase):
         self.login_as(self.branch_a_user)
         listed = self.client.get('/api/suppliers/?month=2026-08').data[0]
         self.assertEqual(listed['branch_payables'], [])
+
+    def test_all_branches_total_includes_manual_figures(self):
+        PurchaseRecord.objects.create(
+            branch=self.branch_b, date='2026-08-15', supplier=self.supplier,
+            item_name='商品', quantity=3, unit_price=100,
+        )
+        self.login_as(self.admin)
+        self.client.patch(
+            f'/api/suppliers/{self.supplier.id}/monthly-payable/?month=2026-08&branch={self.branch_b.id}',
+            {'amount': 500}, format='json',
+        )
+        listed = self.client.get('/api/suppliers/?month=2026-08').data[0]
+        # branch A from its purchases (200) + branch B's manual figure (500)
+        self.assertEqual(float(listed['monthly_payable']), 700)
 
     def test_branch_payables_omits_zero_branches(self):
         self.login_as(self.admin)

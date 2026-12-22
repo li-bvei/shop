@@ -57,7 +57,13 @@ export const useAuthStore = defineStore('auth', {
         // wrong password vs. no-such-account (never distinguished, so a
         // failed login can't be used to enumerate valid account names).
         if (err instanceof ApiError && err.status === 429) throw new Error('too-many-attempts')
-        throw new Error('invalid-credentials')
+        // Only a rejected account/password is "wrong credentials" — a
+        // suspended tenant, a server error or no network each get their own
+        // message, so nobody retypes a correct password over and over.
+        if (err instanceof ApiError && err.messages().includes('organization-suspended')) throw new Error('organization-suspended')
+        if (err instanceof ApiError && (err.status === 400 || err.status === 401)) throw new Error('invalid-credentials')
+        if (err instanceof ApiError) throw new Error('server-error')
+        throw new Error('network-error')
       }
       await this.loadMe()
       // The boot-time preference.init() in main.ts already ran with no

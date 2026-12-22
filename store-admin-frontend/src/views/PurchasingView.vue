@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { apiErrorText } from '@/api/http'
+import NumberInput from '@/components/NumberInput.vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type AutocompleteInstance } from 'element-plus'
@@ -26,7 +28,8 @@ import {
 } from '@/api/purchasing'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
-import { formatCurrency, branchDisplayName, todayJst, currentMonthJst } from '@/utils/format'
+import { formatCurrency, branchDisplayName, todayJst, currentMonthJst, formatMonthKanji } from '@/utils/format'
+import { useTodayJst } from '@/composables/useTodayJst'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useIsMobile } from '@/composables/useIsMobile'
 import PurchasingMobileEntry from '@/components/mobile/PurchasingMobileEntry.vue'
@@ -63,6 +66,12 @@ const row = reactive({
   note: '',
 })
 
+// The entry date follows the calendar on a page left open past midnight —
+// unless someone picked a date on purpose (or is editing a saved row).
+useTodayJst((previous, next) => {
+  if (!editingId.value && row.date === previous) row.date = next
+})
+
 const amountPreview = computed(() => purchaseAmountPreview(row))
 
 // ---- Filters + server-side pagination ------------------------------------
@@ -86,7 +95,28 @@ function supplierName(supplierId: string) {
   return suppliers.value.find((s) => s.id === supplierId)?.name ?? supplierId
 }
 
+// The filters the total above the table was summed under — its label says
+// which month it covers and whether it is narrowed (it always said 今月).
+const totalScope = ref<{ month: string | null; narrowed: boolean }>({ month: '', narrowed: false })
+const totalLabel = computed(() => {
+  const { month, narrowed } = totalScope.value
+  const period = !month
+    ? t('purchasing.allPeriods')
+    : month === currentMonthJst() ? t('purchasing.thisMonth') : formatMonthKanji(month)
+  return t(narrowed ? 'purchasing.periodTotalFiltered' : 'purchasing.periodTotal', { period })
+})
+
+// Filters and pages can change faster than the server answers; only the
+// newest request may fill the table, or a slow older one landing last
+// showed another month's rows under the current filters.
+let fetchSeq = 0
+
 async function fetchData() {
+  const seq = ++fetchSeq
+  const scope = {
+    month: filters.month,
+    narrowed: !!(filters.supplierId || filters.itemName || filters.priceChange || (isAdmin.value && filters.branchId)),
+  }
   const [page, total] = await Promise.all([
     fetchPurchases({
       branchId: filters.branchId || undefined,
@@ -106,11 +136,14 @@ async function fetchData() {
       supplierId: filters.supplierId || undefined,
       month: filters.month || undefined,
       itemName: filters.itemName || undefined,
+      priceChange: filters.priceChange || undefined,
     }),
   ])
+  if (seq !== fetchSeq) return
   purchases.value = page.results
   totalCount.value = page.count
   monthTotal.value = total
+  totalScope.value = scope
 }
 
 async function load() {
@@ -192,12 +225,28 @@ function resetRow() {
   focusItemNameSilently()
 }
 
-function cancelEdit() {
+// Date / branch / supplier the entry row had before 編集 loaded an old
+// record into it — put back when that edit ends, so the next new line is
+// not silently booked on the old record's date, branch or supplier.
+let beforeEdit: { date: string; branchId: string; supplierId: string } | null = null
+
+function endEdit() {
   editingId.value = null
+  if (beforeEdit) {
+    row.date = beforeEdit.date
+    row.branchId = beforeEdit.branchId
+    row.supplierId = beforeEdit.supplierId
+    beforeEdit = null
+  }
+}
+
+function cancelEdit() {
+  endEdit()
   resetRow()
 }
 
 function startEdit(record: PurchaseRecord) {
+  if (!editingId.value) beforeEdit = { date: row.date, branchId: row.branchId, supplierId: row.supplierId }
   editingId.value = record.id
   row.date = record.date
   row.branchId = record.branchId
@@ -259,7 +308,21 @@ function handleRowEnter(event: KeyboardEvent) {
   commitRow()
 }
 
+// One save at a time: a double / held Enter (or a slow network) otherwise
+// registered the same line twice.
+const committing = ref(false)
+
 async function commitRow() {
+  if (committing.value) return
+  committing.value = true
+  try {
+    await commitRowOnce()
+  } finally {
+    committing.value = false
+  }
+}
+
+async function commitRowOnce() {
   const problem = validatePurchaseRow(row)
   if (problem) {
     ElMessage.warning(t(problem.key))
@@ -271,7 +334,7 @@ async function commitRow() {
 
   if (editingId.value) {
     await updatePurchase(editingId.value, payload)
-    editingId.value = null
+    endEdit()
   } else {
     await createPurchase(payload)
     // A brand-new item name just got added to this supplier's history —
@@ -307,13 +370,20 @@ async function handleDelete(record: PurchaseRecord) {
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),
     })
-    await deletePurchase(record.id)
-    ElMessage.success(t('common.deletedSuccess'))
-    if (editingId.value === record.id) cancelEdit()
-    await refreshSilently()
   } catch {
-    // cancelled
+    return // cancelled
   }
+  try {
+    await deletePurchase(record.id)
+  } catch (err) {
+    // Still referenced elsewhere (PROTECT) or the request failed — say so
+    // instead of looking as if the click did nothing.
+    ElMessage.error(apiErrorText(err, 'common.deleteFailed'))
+    return
+  }
+  ElMessage.success(t('common.deletedSuccess'))
+    if (editingId.value === record.id) cancelEdit()
+  await refreshSilently()
 }
 
 // ---- Batch find-and-replace (fixing one repeated wrong date/supplier) ----
@@ -463,7 +533,7 @@ async function openPriceHistory(record: PurchaseRecord) {
       <div class="page-header">
         <div>
           <h3>{{ t('purchasing.pageTitle') }}</h3>
-          <span class="month-total">{{ t('purchasing.monthTotal') }} {{ formatCurrency(monthTotal) }}</span>
+          <span class="month-total">{{ totalLabel }} {{ formatCurrency(monthTotal) }}</span>
         </div>
         <span v-if="editingId" class="cancel-edit" @click="cancelEdit">
           <el-icon><Close /></el-icon>{{ t('common.cancel') }}
@@ -513,17 +583,15 @@ async function openPriceHistory(record: PurchaseRecord) {
               <el-icon><MagicStick /></el-icon>{{ t('purchasing.newItemHint') }}
             </span>
           </div>
-          <el-input
-            v-model.number="row.quantity" type="number" class="c-qty"
+          <NumberInput
+            v-model="row.quantity" decimal class="c-qty"
             :placeholder="t('purchasing.quantity')" @keydown.enter="handleRowEnter"
           />
-          <el-input
-            v-model.number="row.unitPrice" type="number" class="c-price"
+          <NumberInput
+            v-model="row.unitPrice" prefix="¥" class="c-price"
             :placeholder="t('purchasing.unitPrice')" @keydown.enter="handleRowEnter"
-          >
-            <template #prefix>¥</template>
-          </el-input>
-          <el-input :model-value="amountPreview" disabled class="c-amount">
+          />
+          <el-input :model-value="amountPreview.toLocaleString('ja-JP')" disabled class="c-amount">
             <template #prefix>¥</template>
           </el-input>
           <el-input
@@ -586,7 +654,7 @@ async function openPriceHistory(record: PurchaseRecord) {
         <el-button v-if="!isAdmin" :icon="Edit" @click="openBulkReplace">{{ t('purchasing.bulkReplace') }}</el-button>
       </div>
 
-      <el-table :data="purchases" v-loading="loading" :empty-text="t('purchasing.empty')" class="purchase-table">
+      <el-table :data="purchases" v-loading="loading" :empty-text="t(isAdmin ? 'purchasing.emptyAdmin' : 'purchasing.empty')" class="purchase-table">
         <el-table-column prop="date" :label="t('purchasing.date')" width="120" />
         <el-table-column v-if="isAdmin" :label="t('purchasing.branch')" width="110">
           <template #default="{ row: r }">{{ branchName(r.branchId) }}</template>
@@ -599,7 +667,7 @@ async function openPriceHistory(record: PurchaseRecord) {
             <span class="item-name-link" @click="openPriceHistory(r)">{{ r.itemName }}</span>
           </template>
         </el-table-column>
-        <el-table-column prop="quantity" :label="t('purchasing.quantity')" width="90" />
+        <el-table-column prop="quantity" :label="t('purchasing.quantity')" width="90" align="right" />
         <el-table-column :label="t('purchasing.unitPrice')" width="130">
           <template #default="{ row: r }">
             <div>{{ formatCurrency(r.unitPrice) }}</div>
@@ -610,7 +678,7 @@ async function openPriceHistory(record: PurchaseRecord) {
             </div>
           </template>
         </el-table-column>
-        <el-table-column :label="t('purchasing.amountAuto')" width="120">
+        <el-table-column :label="t('purchasing.amountAuto')" width="120" align="right">
           <template #default="{ row: r }">{{ formatCurrency(r.amount) }}</template>
         </el-table-column>
         <el-table-column type="expand" width="42">
@@ -661,8 +729,8 @@ async function openPriceHistory(record: PurchaseRecord) {
           <p v-if="!showFullHistory" class="drawer-subject history-scope-hint">{{ t('purchasing.priceHistoryRecentHint') }}</p>
           <el-table :data="visibleHistoryEntries" size="small" :empty-text="t('purchasing.noHistory')">
             <el-table-column prop="date" :label="t('purchasing.date')" width="110" />
-            <el-table-column prop="quantity" :label="t('purchasing.quantity')" width="80" />
-            <el-table-column :label="t('purchasing.unitPrice')" width="100">
+            <el-table-column prop="quantity" :label="t('purchasing.quantity')" width="80" align="right" />
+            <el-table-column :label="t('purchasing.unitPrice')" width="100" align="right">
               <template #default="{ row: h }">{{ formatCurrency(h.unitPrice) }}</template>
             </el-table-column>
           </el-table>
@@ -670,19 +738,19 @@ async function openPriceHistory(record: PurchaseRecord) {
           <h4 class="drawer-section-title">{{ t('purchasing.supplierComparisonTitle') }}</h4>
           <el-table :data="comparisonEntries" size="small" :empty-text="t('purchasing.noHistory')">
             <el-table-column prop="supplierName" :label="t('purchasing.supplier')" min-width="120" />
-            <el-table-column :label="t('purchasing.latestPrice')" width="100">
+            <el-table-column :label="t('purchasing.latestPrice')" width="100" align="right">
               <template #default="{ row: c }">{{ c.latestUnitPrice !== null ? formatCurrency(c.latestUnitPrice) : '—' }}</template>
             </el-table-column>
-            <el-table-column :label="t('purchasing.avgPrice')" width="100">
+            <el-table-column :label="t('purchasing.avgPrice')" width="100" align="right">
               <template #default="{ row: c }">{{ c.avgUnitPrice !== null ? formatCurrency(Math.round(c.avgUnitPrice)) : '—' }}</template>
             </el-table-column>
-            <el-table-column prop="recordCount" :label="t('purchasing.recordCount')" width="70" />
+            <el-table-column prop="recordCount" :label="t('purchasing.recordCount')" width="70" align="right" />
           </el-table>
         </template>
       </div>
     </el-drawer>
 
-    <el-dialog v-model="bulkReplaceDialogVisible" :title="t('purchasing.bulkReplaceTitle')" width="520px">
+    <el-dialog v-model="bulkReplaceDialogVisible" :close-on-click-modal="false" :title="t('purchasing.bulkReplaceTitle')" width="520px">
       <p class="bulk-replace-hint">{{ t('purchasing.bulkReplaceScopeHint') }}</p>
 
       <div class="bulk-replace-section-title">{{ t('purchasing.bulkReplaceMatchSection') }}</div>

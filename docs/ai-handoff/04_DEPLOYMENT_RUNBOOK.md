@@ -12,6 +12,33 @@
 
 ## 最近一次生产部署
 
+- 日期：2026-12-23，提交 `0971230`（从 `bc6bab8` 升级），无新迁移。
+- 服务器内存紧张（1.7G 内存，3G swap 几乎用满，同机还有其他项目），没有在服务器上构建，改为本机构建后上传：
+
+  ```bash
+  # 本机：从提交导出干净代码再构建（避免把本地忽略的文件打进镜像）
+  git archive <提交> store-admin-backend store-admin-frontend | tar -x -C <空目录>
+  docker build --platform linux/amd64 -t shop-backend:<提交> <空目录>/store-admin-backend
+  docker build --platform linux/amd64 -t shop-frontend:<提交> <空目录>/store-admin-frontend
+  docker save --platform linux/amd64 shop-backend:<提交> shop-frontend:<提交> | gzip | ssh <服务器> 'gunzip | docker load'
+  # 服务器：/www/wwwroot/shop
+  git pull --ff-only origin main
+  docker tag shop-backend:<提交> shop-backend:latest && docker tag shop-frontend:<提交> shop-frontend:latest
+  docker compose run --rm --no-deps backend python manage.py migrate --plan   # 有迁移时先备份再 migrate
+  docker compose up -d --no-build backend frontend
+  ```
+
+- 部署前数据库备份：服务器 `/root/shop-backups/shop-before-0971230-20261222-234340.sql.gz`。
+- 回滚（服务器上保留了旧镜像 `bc6bab8`）：
+
+  ```bash
+  cd /www/wwwroot/shop && docker tag shop-backend:bc6bab8 shop-backend:latest && docker tag shop-frontend:bc6bab8 shop-frontend:latest && docker compose up -d --no-build backend frontend
+  ```
+
+- 在服务器上用 `http://localhost:8082` 检查接口会返回 400（域名白名单），要加 `-H "Host: shop-stamp.com"`。
+
+## 更早的生产部署（2026-09-18）
+
 - 日期：2026-09-18
 - 提交：`a293455 ui: show branch name instead of internal id`
 - 路径与命令：`cd /www/wwwroot/shop && bash deploy.sh`

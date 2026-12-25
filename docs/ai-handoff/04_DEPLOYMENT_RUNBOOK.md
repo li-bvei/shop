@@ -12,7 +12,7 @@
 
 ## 最近一次生产部署
 
-- 日期：2026-12-23，提交 `0971230`（从 `bc6bab8` 升级），无新迁移。
+- 日期：2026-12-26，提交 `2aa6a1d`（从 `0971230` 升级），迁移 `lottery.0003`、`lottery.0004`（只新增表和字段）。
 - 服务器内存紧张（1.7G 内存，3G swap 几乎用满，同机还有其他项目），没有在服务器上构建，改为本机构建后上传：
 
   ```bash
@@ -28,11 +28,11 @@
   docker compose up -d --no-build backend frontend
   ```
 
-- 部署前数据库备份：服务器 `/root/shop-backups/shop-before-0971230-20261222-234340.sql.gz`。
-- 回滚（服务器上保留了旧镜像 `bc6bab8`）：
+- 部署前数据库备份：服务器 `/root/shop-backups/shop-before-2aa6a1d-20261225-235723.sql.gz`（用 `ssh … 'bash -s' < 脚本` 时，`docker compose exec -T` 要加 `</dev/null`，否则会读掉脚本剩下的部分）。
+- 回滚（服务器上保留了旧镜像 `0971230`、`bc6bab8`）。数据库不用退回，但 `lottery_kyotorecord.won` 不能为空且没有数据库默认值，旧版本新增京都记录会报错，其他功能不受影响：
 
   ```bash
-  cd /www/wwwroot/shop && docker tag shop-backend:bc6bab8 shop-backend:latest && docker tag shop-frontend:bc6bab8 shop-frontend:latest && docker compose up -d --no-build backend frontend
+  cd /www/wwwroot/shop && docker tag shop-backend:0971230 shop-backend:latest && docker tag shop-frontend:0971230 shop-frontend:latest && docker compose up -d --no-build backend frontend
   ```
 
 - 在服务器上用 `http://localhost:8082` 检查接口会返回 400（域名白名单），要加 `-H "Host: shop-stamp.com"`。

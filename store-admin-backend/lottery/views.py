@@ -1,9 +1,18 @@
 import django_filters
-from django.db.models import Q
+from django.db import transaction
+from django.db.models import Count, Max, Q
+from django.db.models.functions import ExtractMonth, ExtractYear
+from django.utils import timezone
 from rest_framework import viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
+from .access import (
+    LotteryAuthentication, PasscodeIpThrottle, PasscodeTotalThrottle, find_by_passcode, forget_device, remember_device,
+)
 from .models import DabingPerson, DabingRecord, DabingStore, KyotoDrawBatch, KyotoPerson, KyotoRecord
 from .serializers import (
     DabingPersonSerializer,
@@ -12,16 +21,43 @@ from .serializers import (
     KyotoDrawBatchSerializer,
     KyotoPersonSerializer,
     KyotoRecordSerializer,
+    KyotoResultsSerializer,
 )
 
 
-class OrganizationScopedViewSet(viewsets.ModelViewSet):
-    """Lottery is an organization-level module, intentionally independent
-    from the existing operational Branch model."""
+class LotterySessionView(APIView):
+    """GET: is this device signed in? POST {passcode}: sign it in.
+    DELETE: sign it out."""
 
-    # Lottery work is shared across the organization. Staff accounts are
-    # allowed here explicitly, while every queryset still remains tenant
-    # scoped below.
+    authentication_classes = [LotteryAuthentication]
+
+    def get_permissions(self):
+        return [IsAuthenticated() if self.request.method == 'GET' else AllowAny()]
+
+    def get_throttles(self):
+        return [PasscodeIpThrottle(), PasscodeTotalThrottle()] if self.request.method == 'POST' else []
+
+    def get(self, request):
+        # Renewed on every visit: a device in use never has to sign in again.
+        return remember_device(Response({'name': request.user.name}), request.user)
+
+    def post(self, request):
+        passcode = request.data.get('passcode') if isinstance(request.data, dict) else None
+        access = find_by_passcode(passcode.strip()) if isinstance(passcode, str) else None
+        if access is None:
+            raise ValidationError({'code': ['lottery-passcode-wrong']})
+        return remember_device(Response({'name': access.name}), access)
+
+    def delete(self, request):
+        return forget_device(Response(status=204))
+
+
+class LotteryViewSet(viewsets.ModelViewSet):
+    """Independent from the shops: no Branch, and not opened by a shop
+    account. `request.user` is the LotteryAccess of the passcode used; rows
+    are limited to the organization that passcode was made for."""
+
+    authentication_classes = [LotteryAuthentication]
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
@@ -31,7 +67,7 @@ class OrganizationScopedViewSet(viewsets.ModelViewSet):
         serializer.save(organization=self.request.user.organization)
 
 
-class DabingStoreViewSet(OrganizationScopedViewSet):
+class DabingStoreViewSet(LotteryViewSet):
     serializer_class = DabingStoreSerializer
     queryset = DabingStore.objects.all()
     filterset_fields = ['is_active']
@@ -48,16 +84,16 @@ class DabingStoreViewSet(OrganizationScopedViewSet):
         return super().list(request, *args, **kwargs)
 
 
-class DabingPersonViewSet(OrganizationScopedViewSet):
+class DabingPersonViewSet(LotteryViewSet):
     serializer_class = DabingPersonSerializer
-    queryset = DabingPerson.objects.all()
+    # last_used orders the phone picker: whoever was entered recently first.
+    queryset = DabingPerson.objects.annotate(last_used=Max('records__draw_date'))
     filterset_fields = ['is_active']
 
     def get_queryset(self):
         qs = super().get_queryset()
         keyword = self.request.query_params.get('search', '').strip()
         if keyword:
-            from django.db.models import Q
             qs = qs.filter(Q(name__icontains=keyword) | Q(phone__icontains=keyword))
         return qs
 
@@ -82,10 +118,20 @@ class DabingRecordFilter(django_filters.FilterSet):
         return queryset.filter(Q(person__name__icontains=value) | Q(phone_snapshot__icontains=value))
 
 
-class DabingRecordViewSet(OrganizationScopedViewSet):
+class DabingRecordViewSet(LotteryViewSet):
     serializer_class = DabingRecordSerializer
-    queryset = DabingRecord.objects.select_related('store', 'person', 'created_by').all()
+    queryset = DabingRecord.objects.select_related('store', 'person', 'created_by', 'entered_by').all()
     filterset_class = DabingRecordFilter
+
+    @action(detail=False)
+    def months(self, request):
+        """The months that have records (by draw date), newest first."""
+        rows = (
+            self.get_queryset().order_by()
+            .values(year=ExtractYear('draw_date'), month=ExtractMonth('draw_date'))
+            .annotate(count=Count('id')).order_by('-year', '-month')
+        )
+        return Response([{'month': f"{row['year']}-{row['month']:02d}", 'count': row['count']} for row in rows])
 
     def perform_create(self, serializer):
         person = serializer.validated_data['person']
@@ -106,39 +152,53 @@ class DabingRecordViewSet(OrganizationScopedViewSet):
             contact_snapshot=person.contact,
             mobile_model_snapshot=person.mobile_model,
             birthday_snapshot=person.birthday,
-            created_by=self.request.user,
+            entered_by=self.request.user,
         )
 
     def perform_update(self, serializer):
-        person = serializer.validated_data.get('person', serializer.instance.person)
-        store = serializer.validated_data.get('store', serializer.instance.store)
-        if not store.is_active:
+        record = serializer.instance
+        data = serializer.validated_data
+        person = data.get('person', record.person)
+        store = data.get('store', record.store)
+        # A record already at a since-closed store can still have its date or
+        # time corrected; it just can't be moved to one.
+        if store != record.store and not store.is_active:
             raise ValidationError({'store': ['store-inactive']})
-        serializer.save(
+        if DabingRecord.objects.filter(
+            organization=record.organization,
             store=store,
             person=person,
-            phone_snapshot=person.phone,
-            contact_snapshot=person.contact,
-            mobile_model_snapshot=person.mobile_model,
-            birthday_snapshot=person.birthday,
-        )
+            draw_date=data.get('draw_date', record.draw_date),
+            draw_time=data.get('draw_time', record.draw_time),
+        ).exclude(pk=record.pk).exists():
+            raise ValidationError({'code': ['record-already-exists']})
+        # Snapshots describe the person at entry time: rescheduling keeps
+        # them, only switching to another person retakes them.
+        snapshots = {}
+        if person != record.person:
+            snapshots = {
+                'phone_snapshot': person.phone,
+                'contact_snapshot': person.contact,
+                'mobile_model_snapshot': person.mobile_model,
+                'birthday_snapshot': person.birthday,
+            }
+        serializer.save(**snapshots)
 
 
-class KyotoPersonViewSet(OrganizationScopedViewSet):
+class KyotoPersonViewSet(LotteryViewSet):
     serializer_class = KyotoPersonSerializer
-    queryset = KyotoPerson.objects.all()
+    queryset = KyotoPerson.objects.annotate(last_used=Max('records__batch__publish_date'))
     filterset_fields = ['is_active']
 
     def get_queryset(self):
         qs = super().get_queryset()
         keyword = self.request.query_params.get('search', '').strip()
         if keyword:
-            from django.db.models import Q
             qs = qs.filter(Q(name__icontains=keyword) | Q(phone__icontains=keyword))
         return qs
 
 
-class KyotoDrawBatchViewSet(OrganizationScopedViewSet):
+class KyotoDrawBatchViewSet(LotteryViewSet):
     serializer_class = KyotoDrawBatchSerializer
     queryset = KyotoDrawBatch.objects.all()
     filterset_fields = ['is_active', 'publish_date']
@@ -164,10 +224,25 @@ class KyotoRecordFilter(django_filters.FilterSet):
         return queryset.filter(Q(person__name__icontains=value) | Q(phone_snapshot__icontains=value))
 
 
-class KyotoRecordViewSet(OrganizationScopedViewSet):
+class KyotoRecordViewSet(LotteryViewSet):
     serializer_class = KyotoRecordSerializer
-    queryset = KyotoRecord.objects.select_related('batch', 'person', 'created_by').all()
+    queryset = KyotoRecord.objects.select_related('batch', 'person', 'created_by', 'entered_by').all()
     filterset_class = KyotoRecordFilter
+
+    @action(detail=False, methods=['post'])
+    def results(self, request):
+        """Who was drawn: {won: [ids], not_won: [ids]}, saved together or not
+        at all. Entries in neither list keep their result, so two people can
+        record results at the same time."""
+        serializer = KyotoResultsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        won, not_won = set(serializer.validated_data['won']), set(serializer.validated_data['not_won'])
+        with transaction.atomic():
+            if self.get_queryset().filter(pk__in=won | not_won).count() != len(won | not_won):
+                raise ValidationError({'code': ['record-not-found']})
+            for ids, value in ((won, True), (not_won, False)):
+                self.get_queryset().filter(pk__in=ids).update(won=value, updated_at=timezone.now())
+        return Response(status=204)
 
     def perform_create(self, serializer):
         person = serializer.validated_data['person']
@@ -181,7 +256,7 @@ class KyotoRecordViewSet(OrganizationScopedViewSet):
         serializer.save(
             organization=self.request.user.organization,
             phone_snapshot=person.phone,
-            created_by=self.request.user,
+            entered_by=self.request.user,
         )
 
     def perform_update(self, serializer):

@@ -8,6 +8,12 @@ def last_four(phone):
     return digits[-4:] if digits else ''
 
 
+def entered_by_name(record):
+    if record.entered_by:
+        return record.entered_by.name
+    return record.created_by.username if record.created_by else None
+
+
 class DabingStoreSerializer(serializers.ModelSerializer):
     class Meta:
         model = DabingStore
@@ -16,10 +22,12 @@ class DabingStoreSerializer(serializers.ModelSerializer):
 
 class DabingPersonSerializer(serializers.ModelSerializer):
     phone_last_four = serializers.SerializerMethodField()
+    # Annotated by the viewset; absent (null) on a just-created person.
+    last_used = serializers.DateField(read_only=True, allow_null=True)
 
     class Meta:
         model = DabingPerson
-        fields = ['id', 'name', 'phone', 'contact', 'phone_last_four', 'birthday', 'mobile_model', 'note', 'is_active']
+        fields = ['id', 'name', 'phone', 'contact', 'phone_last_four', 'birthday', 'mobile_model', 'note', 'is_active', 'last_used']
 
     def get_phone_last_four(self, obj):
         return last_four(obj.phone)
@@ -33,7 +41,7 @@ class DabingRecordSerializer(serializers.ModelSerializer):
     phone_last_four = serializers.SerializerMethodField()
     mobile_model = serializers.CharField(source='mobile_model_snapshot', read_only=True)
     birthday = serializers.DateField(source='birthday_snapshot', read_only=True)
-    created_by_name = serializers.CharField(source='created_by.username', read_only=True, default=None)
+    created_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = DabingRecord
@@ -45,6 +53,9 @@ class DabingRecordSerializer(serializers.ModelSerializer):
 
     def get_phone_last_four(self, obj):
         return last_four(obj.phone_snapshot)
+
+    def get_created_by_name(self, obj):
+        return entered_by_name(obj)
 
     def validate(self, attrs):
         request = self.context.get('request')
@@ -60,10 +71,12 @@ class DabingRecordSerializer(serializers.ModelSerializer):
 
 class KyotoPersonSerializer(serializers.ModelSerializer):
     phone_last_four = serializers.SerializerMethodField()
+    # Annotated by the viewset; absent (null) on a just-created person.
+    last_used = serializers.DateField(read_only=True, allow_null=True)
 
     class Meta:
         model = KyotoPerson
-        fields = ['id', 'name', 'phone', 'phone_last_four', 'note', 'is_active']
+        fields = ['id', 'name', 'phone', 'phone_last_four', 'note', 'is_active', 'last_used']
 
     def get_phone_last_four(self, obj):
         return last_four(obj.phone)
@@ -92,18 +105,22 @@ class KyotoRecordSerializer(serializers.ModelSerializer):
     person_name = serializers.CharField(source='person.name', read_only=True)
     phone = serializers.CharField(source='phone_snapshot', read_only=True)
     phone_last_four = serializers.SerializerMethodField()
-    created_by_name = serializers.CharField(source='created_by.username', read_only=True, default=None)
+    created_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = KyotoRecord
         fields = [
             'id', 'batch', 'batch_label', 'draw_start_date', 'draw_end_date', 'publish_date',
-            'person', 'person_name', 'phone', 'phone_last_four', 'quantity', 'created_by_name', 'created_at',
+            'person', 'person_name', 'phone', 'phone_last_four', 'quantity', 'won', 'created_by_name', 'created_at',
         ]
-        read_only_fields = ['batch_label', 'draw_start_date', 'draw_end_date', 'publish_date', 'phone', 'phone_last_four', 'created_by_name']
+        # won: set through kyoto-records/results/ only.
+        read_only_fields = ['won', 'batch_label', 'draw_start_date', 'draw_end_date', 'publish_date', 'phone', 'phone_last_four', 'created_by_name']
 
     def get_phone_last_four(self, obj):
         return last_four(obj.phone_snapshot)
+
+    def get_created_by_name(self, obj):
+        return entered_by_name(obj)
 
     def validate(self, attrs):
         request = self.context.get('request')
@@ -114,4 +131,14 @@ class KyotoRecordSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'batch': ['batch-outside-organization']})
         if user and person and person.organization_id != user.organization_id:
             raise serializers.ValidationError({'person': ['person-outside-organization']})
+        return attrs
+
+
+class KyotoResultsSerializer(serializers.Serializer):
+    won = serializers.ListField(child=serializers.IntegerField(), default=list)
+    not_won = serializers.ListField(child=serializers.IntegerField(), default=list)
+
+    def validate(self, attrs):
+        if set(attrs['won']) & set(attrs['not_won']):
+            raise serializers.ValidationError({'code': ['record-in-both-lists']})
         return attrs

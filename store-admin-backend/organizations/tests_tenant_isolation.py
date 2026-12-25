@@ -66,12 +66,4 @@ class BodyBranchCannotPointAtAnotherTenantTests(TwoOrganizationApiTestCase):
 
 class FeatureGatePrefixTests(TwoOrganizationApiTestCase):
     def test_previously_ungated_paths_now_map_to_their_module(self):
-        self.assertEqual(feature_for_path('/api/lottery/dabing-stores/'), 'lottery')
         self.assertEqual(feature_for_path('/api/promotions/redemption-options/'), 'promotions')
-
-    def test_disabled_lottery_is_actually_blocked(self):
-        OrganizationFeature.objects.create(organization=self.org_a, feature='lottery', enabled=False)
-        self.login_as(self.admin_a)
-        resp = self.client.get('/api/lottery/dabing-stores/')
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.json()['detail'], 'feature-disabled')

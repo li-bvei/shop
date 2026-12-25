@@ -26,7 +26,7 @@
 | `inventory` / `purchasing` | 商品库存、供应商、进货 |
 | `staff` / `scheduling` / `wages` | 员工、排班、工资 |
 | `promotions` | 当前积分卡、活动、打卡、奖品、抽奖、券、风控 |
-| `lottery` | 历史抽奖名单/导入，不是新营销抽奖引擎 |
+| `lottery` | 个人用的大饼／京都爱电王抽奖记录（`/lottery`），独立口令，与店铺账号、功能开关无关；不是营销抽奖引擎 |
 
 API 总入口在 `store-admin-backend/config/urls.py`。跨模块权限和机构功能门禁在 `common/permissions.py`、`common/features.py`、`common/middleware.py`。
 

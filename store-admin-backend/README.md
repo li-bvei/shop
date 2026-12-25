@@ -390,6 +390,24 @@ rules are not overwritten. Monthly result edits use
 still be read. The current v2_simple UI and calculation path neither exposes
 nor computes those premiums/adjustments.
 
+## Lottery module (`lottery/`) — personal tool, not a shop feature
+
+大饼 / 京都爱电王 records for the `/lottery` page. Unrelated to `promotions`' draws, to branches and to shop accounts:
+
+- Sign-in is a numeric passcode per person (`LotteryAccess`, hashed). Set, change or remove it on the server; the passcode
+  is typed in, never passed as an argument. The name is shown as 登记人 on the records that person enters:
+
+  ```bash
+  python manage.py lottery_passcode <name>
+  python manage.py lottery_passcode <name> --remove
+  ```
+
+- `lottery/access.py`: an HttpOnly, SameSite=Strict cookie limited to `/api/lottery/` keeps a device signed in for 180
+  days from its last visit. Changing or removing a passcode signs its devices out. Attempts are limited per IP and in total.
+- `POST /api/lottery/kyoto-records/results/` `{won: [ids], not_won: [ids]}` records who was drawn (`KyotoRecord.won`), all
+  or nothing; entries in neither list keep their result.
+- Shop JWTs get 401 on `/api/lottery/`, and the module is not in `common.features` (no per-organization switch).
+
 ## Promotions module (`promotions/`) — loyalty card + lottery
 
 The customer-facing loyalty card from `打卡与抽奖实施方案.md`. **Phases 1,

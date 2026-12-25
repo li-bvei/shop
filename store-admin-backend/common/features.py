@@ -22,7 +22,6 @@ FEATURE_REGISTRY = {
     'scheduling': {'name_zh': '排班管理', 'name_ja': 'シフト管理'},
     'wages': {'name_zh': '工资计算', 'name_ja': '給与計算'},
     'promotions': {'name_zh': '积分卡活动', 'name_ja': 'ポイントカード'},
-    'lottery': {'name_zh': '抽奖导入', 'name_ja': '抽選インポート'},
 }
 
 # API path (relative to /api/) prefix -> feature key. The guest loyalty
@@ -56,8 +55,6 @@ _PATH_FEATURE_PREFIXES = (
     ('promotions/risk-events', 'promotions'),
     ('promotions/staff-permissions', 'promotions'),
     ('promotions/redemption-options', 'promotions'),
-    # No trailing slash: feature_for_path appends one itself.
-    ('lottery', 'lottery'),
 )
 
 

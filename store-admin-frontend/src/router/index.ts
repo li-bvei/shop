@@ -73,6 +73,15 @@ const router = createRouter({
       meta: { roles: ['staff', 'branch', 'admin'], feature: 'promotions' },
     },
     {
+      // Personal draw-record tool, unrelated to the shops: a phone page of its
+      // own, reached by URL (no menu entry on purpose). `public` = no shop
+      // login; the page asks for its own passcode (components/lottery/LotteryLock.vue).
+      path: '/lottery',
+      name: 'lottery',
+      component: () => import('@/views/LotteryView.vue'),
+      meta: { public: true },
+    },
+    {
       path: '/',
       component: () => import('@/layouts/AppShell.vue'),
       redirect: () => homeRoute(),
@@ -82,12 +91,6 @@ const router = createRouter({
           name: 'dashboard',
           component: () => import('@/views/DashboardView.vue'),
           meta: { roles: ['admin', 'branch'] },
-        },
-        {
-          path: 'lottery',
-          name: 'lottery',
-          component: () => import('@/views/LotteryView.vue'),
-          meta: { roles: ['admin', 'branch'], feature: 'lottery' },
         },
         {
           path: 'monthly-analysis',

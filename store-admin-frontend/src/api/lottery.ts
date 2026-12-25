@@ -1,4 +1,4 @@
-import { http } from './http'
+import { http } from './lotteryHttp'
 
 export interface DabingStore {
   id: string
@@ -17,6 +17,8 @@ export interface DabingPerson {
   mobileModel: string
   note: string
   isActive: boolean
+  /** Latest draw / publish date this person has a record on. */
+  lastUsed: string | null
 }
 
 export interface DabingRecord {
@@ -43,6 +45,8 @@ export interface KyotoPerson {
   phoneLastFour: string
   note: string
   isActive: boolean
+  /** Latest draw / publish date this person has a record on. */
+  lastUsed: string | null
 }
 
 export interface KyotoDrawBatch {
@@ -67,21 +71,22 @@ export interface KyotoRecord {
   phone: string
   phoneLastFour: string
   quantity: number | null
+  won: boolean
   createdByName: string | null
   createdAt: string
 }
 
 interface DabingStoreDto { id: number; name: string; sort_order: number; is_active: boolean }
-interface DabingPersonDto { id: number; name: string; phone: string; contact: string; phone_last_four: string; birthday: string | null; mobile_model: string; note: string; is_active: boolean }
+interface DabingPersonDto { id: number; name: string; phone: string; contact: string; phone_last_four: string; birthday: string | null; mobile_model: string; note: string; is_active: boolean; last_used: string | null }
 interface DabingRecordDto {
   id: number; store: number; store_name: string; person: number; person_name: string; draw_date: string; draw_time: string;
   phone: string; contact: string; phone_last_four: string; mobile_model: string; birthday: string | null; created_by_name: string | null; created_at: string
 }
-interface KyotoPersonDto { id: number; name: string; phone: string; phone_last_four: string; note: string; is_active: boolean }
+interface KyotoPersonDto { id: number; name: string; phone: string; phone_last_four: string; note: string; is_active: boolean; last_used: string | null }
 interface KyotoBatchDto { id: number; draw_start_date: string; draw_end_date: string; publish_date: string; label: string; display_label: string; is_active: boolean }
 interface KyotoRecordDto {
   id: number; batch: number; batch_label: string; draw_start_date: string; draw_end_date: string; publish_date: string;
-  person: number; person_name: string; phone: string; phone_last_four: string; quantity: number | null; created_by_name: string | null; created_at: string
+  person: number; person_name: string; phone: string; phone_last_four: string; quantity: number | null; won: boolean; created_by_name: string | null; created_at: string
 }
 
 function fromDabingStore(dto: DabingStoreDto): DabingStore {
@@ -89,7 +94,7 @@ function fromDabingStore(dto: DabingStoreDto): DabingStore {
 }
 
 function fromDabingPerson(dto: DabingPersonDto): DabingPerson {
-  return { id: String(dto.id), name: dto.name, phone: dto.phone, contact: dto.contact, phoneLastFour: dto.phone_last_four, birthday: dto.birthday, mobileModel: dto.mobile_model, note: dto.note, isActive: dto.is_active }
+  return { id: String(dto.id), name: dto.name, phone: dto.phone, contact: dto.contact, phoneLastFour: dto.phone_last_four, birthday: dto.birthday, mobileModel: dto.mobile_model, note: dto.note, isActive: dto.is_active, lastUsed: dto.last_used }
 }
 
 function fromDabingRecord(dto: DabingRecordDto): DabingRecord {
@@ -97,7 +102,7 @@ function fromDabingRecord(dto: DabingRecordDto): DabingRecord {
 }
 
 function fromKyotoPerson(dto: KyotoPersonDto): KyotoPerson {
-  return { id: String(dto.id), name: dto.name, phone: dto.phone, phoneLastFour: dto.phone_last_four, note: dto.note, isActive: dto.is_active }
+  return { id: String(dto.id), name: dto.name, phone: dto.phone, phoneLastFour: dto.phone_last_four, note: dto.note, isActive: dto.is_active, lastUsed: dto.last_used }
 }
 
 function fromKyotoBatch(dto: KyotoBatchDto): KyotoDrawBatch {
@@ -105,7 +110,7 @@ function fromKyotoBatch(dto: KyotoBatchDto): KyotoDrawBatch {
 }
 
 function fromKyotoRecord(dto: KyotoRecordDto): KyotoRecord {
-  return { id: String(dto.id), batchId: String(dto.batch), batchLabel: dto.batch_label, drawStartDate: dto.draw_start_date, drawEndDate: dto.draw_end_date, publishDate: dto.publish_date, personId: String(dto.person), personName: dto.person_name, phone: dto.phone, phoneLastFour: dto.phone_last_four, quantity: dto.quantity, createdByName: dto.created_by_name, createdAt: dto.created_at }
+  return { id: String(dto.id), batchId: String(dto.batch), batchLabel: dto.batch_label, drawStartDate: dto.draw_start_date, drawEndDate: dto.draw_end_date, publishDate: dto.publish_date, personId: String(dto.person), personName: dto.person_name, phone: dto.phone, phoneLastFour: dto.phone_last_four, quantity: dto.quantity, won: dto.won, createdByName: dto.created_by_name, createdAt: dto.created_at }
 }
 
 export async function fetchDabingStores(): Promise<DabingStore[]> {
@@ -125,8 +130,15 @@ export async function fetchDabingPeople(search = ''): Promise<DabingPerson[]> {
   return rows.map(fromDabingPerson)
 }
 
-export async function createDabingPerson(payload: Omit<DabingPerson, 'id' | 'phoneLastFour' | 'isActive'>): Promise<DabingPerson> {
+export type DabingPersonInput = Omit<DabingPerson, 'id' | 'phoneLastFour' | 'isActive' | 'lastUsed'>
+
+export async function createDabingPerson(payload: DabingPersonInput): Promise<DabingPerson> {
   const dto = await http.post<DabingPersonDto>('/lottery/dabing-people/', { name: payload.name, phone: payload.phone, contact: payload.contact, birthday: payload.birthday, mobile_model: payload.mobileModel, note: payload.note, is_active: true })
+  return fromDabingPerson(dto)
+}
+
+export async function updateDabingPerson(id: string, payload: DabingPersonInput): Promise<DabingPerson> {
+  const dto = await http.patch<DabingPersonDto>(`/lottery/dabing-people/${id}/`, { name: payload.name, phone: payload.phone, contact: payload.contact, birthday: payload.birthday, mobile_model: payload.mobileModel, note: payload.note })
   return fromDabingPerson(dto)
 }
 
@@ -144,8 +156,19 @@ export async function fetchDabingRecords(
   return rows.map(fromDabingRecord)
 }
 
+/** A month ('YYYY-MM') that has records, by draw date. */
+export interface DabingMonth { month: string; count: number }
+export async function fetchDabingMonths(): Promise<DabingMonth[]> {
+  return http.get<DabingMonth[]>('/lottery/dabing-records/months/')
+}
+
 export async function createDabingRecord(payload: { storeId: string; personId: string; drawDate: string; drawTime: string }): Promise<DabingRecord> {
   const dto = await http.post<DabingRecordDto>('/lottery/dabing-records/', { store: payload.storeId, person: payload.personId, draw_date: payload.drawDate, draw_time: payload.drawTime })
+  return fromDabingRecord(dto)
+}
+
+export async function updateDabingRecord(id: string, payload: { storeId: string; drawDate: string; drawTime: string }): Promise<DabingRecord> {
+  const dto = await http.patch<DabingRecordDto>(`/lottery/dabing-records/${id}/`, { store: payload.storeId, draw_date: payload.drawDate, draw_time: payload.drawTime })
   return fromDabingRecord(dto)
 }
 
@@ -165,6 +188,11 @@ export async function createKyotoPerson(payload: { name: string; phone: string; 
   return fromKyotoPerson(dto)
 }
 
+export async function updateKyotoPerson(id: string, payload: { name: string; phone: string; note: string }): Promise<KyotoPerson> {
+  const dto = await http.patch<KyotoPersonDto>(`/lottery/kyoto-people/${id}/`, payload)
+  return fromKyotoPerson(dto)
+}
+
 export async function fetchKyotoBatches(): Promise<KyotoDrawBatch[]> {
   const rows = await http.get<KyotoBatchDto[]>('/lottery/kyoto-batches/?is_active=true')
   return rows.map(fromKyotoBatch)
@@ -172,6 +200,11 @@ export async function fetchKyotoBatches(): Promise<KyotoDrawBatch[]> {
 
 export async function createKyotoBatch(payload: { drawStartDate: string; drawEndDate: string; publishDate: string; label: string }): Promise<KyotoDrawBatch> {
   const dto = await http.post<KyotoBatchDto>('/lottery/kyoto-batches/', { draw_start_date: payload.drawStartDate, draw_end_date: payload.drawEndDate, publish_date: payload.publishDate, label: payload.label, is_active: true })
+  return fromKyotoBatch(dto)
+}
+
+export async function updateKyotoBatch(id: string, payload: { drawStartDate: string; drawEndDate: string; publishDate: string; label: string }): Promise<KyotoDrawBatch> {
+  const dto = await http.patch<KyotoBatchDto>(`/lottery/kyoto-batches/${id}/`, { draw_start_date: payload.drawStartDate, draw_end_date: payload.drawEndDate, publish_date: payload.publishDate, label: payload.label })
   return fromKyotoBatch(dto)
 }
 
@@ -191,6 +224,11 @@ export async function fetchKyotoRecords(
 export async function createKyotoRecord(payload: { batchId: string; personId: string }): Promise<KyotoRecord> {
   const dto = await http.post<KyotoRecordDto>('/lottery/kyoto-records/', { batch: payload.batchId, person: payload.personId })
   return fromKyotoRecord(dto)
+}
+
+/** Entries in neither list keep their result. */
+export async function saveKyotoResults(changes: { won: string[]; notWon: string[] }): Promise<void> {
+  await http.post('/lottery/kyoto-records/results/', { won: changes.won.map(Number), not_won: changes.notWon.map(Number) })
 }
 
 export async function deleteKyotoRecord(id: string): Promise<void> {

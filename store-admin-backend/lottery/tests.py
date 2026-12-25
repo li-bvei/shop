@@ -1,14 +1,123 @@
 from datetime import date
+from io import StringIO
+from unittest.mock import patch
+
+from django.contrib.auth.hashers import make_password
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from rest_framework.test import APIClient
 
 from common.test_utils import ApiTestCase, TwoOrganizationApiTestCase
 
-from .models import DabingPerson, DabingRecord, DabingStore, KyotoDrawBatch, KyotoPerson, KyotoRecord
+from .access import COOKIE_NAME
+from .models import DabingPerson, DabingRecord, DabingStore, KyotoDrawBatch, KyotoPerson, KyotoRecord, LotteryAccess
+
+PASSCODE = '70418263'
+
+
+def sign_in(client, organization, name='DEMO 记录人', passcode=PASSCODE):
+    access = LotteryAccess.objects.create(organization=organization, name=name, passcode_hash=make_password(passcode))
+    response = client.post('/api/lottery/session/', {'passcode': passcode}, format='json')
+    assert response.status_code == 200, response.data
+    return access
+
+
+class LotteryAccessTests(ApiTestCase):
+    def test_a_shop_account_does_not_open_the_lottery_page(self):
+        for user in (self.admin, self.branch_a_user, self.staff_user):
+            self.login_as(user)
+            self.assertEqual(self.client.get('/api/lottery/session/').status_code, 401)
+            self.assertEqual(self.client.get('/api/lottery/dabing-people/').status_code, 401)
+            self.assertEqual(self.client.post('/api/lottery/kyoto-people/', {'name': 'x'}, format='json').status_code, 401)
+
+    def test_a_passcode_opens_the_lottery_page_and_nothing_else(self):
+        sign_in(self.client, self.org)
+        self.assertEqual(self.client.get('/api/lottery/session/').data, {'name': 'DEMO 记录人'})
+        self.assertEqual(self.client.get('/api/lottery/dabing-people/').status_code, 200)
+        for path in ('/api/auth/me/', '/api/branches/', '/api/daily-reports/'):
+            self.assertEqual(self.client.get(path).status_code, 401, path)
+
+    def test_the_device_cookie_is_not_readable_by_scripts_nor_sent_elsewhere(self):
+        sign_in(self.client, self.org)
+        cookie = self.client.cookies[COOKIE_NAME]
+        self.assertTrue(cookie['httponly'])
+        self.assertEqual((cookie['samesite'], cookie['path']), ('Strict', '/api/lottery/'))
+        self.assertNotIn(PASSCODE, cookie.value)
+
+    def test_wrong_passcodes_are_refused_and_limited(self):
+        LotteryAccess.objects.create(organization=self.org, name='DEMO', passcode_hash=make_password(PASSCODE))
+        for body in ({'passcode': '00000000'}, {'passcode': ''}, {'passcode': None}, {}, ['x']):
+            response = self.client.post('/api/lottery/session/', body, format='json')
+            self.assertEqual(response.status_code, 400)
+            self.assertNotIn(COOKIE_NAME, response.cookies)
+        statuses = {self.client.post('/api/lottery/session/', {'passcode': '00000000'}, format='json').status_code for _ in range(20)}
+        self.assertIn(429, statuses)
+
+    def test_guessing_from_many_addresses_is_limited_too(self):
+        statuses = [
+            self.client.post('/api/lottery/session/', {}, format='json', HTTP_X_FORWARDED_FOR=f'203.0.113.{n}').status_code
+            for n in range(61)
+        ]
+        self.assertEqual((statuses[0], statuses[-1]), (400, 429))
+
+    def test_changing_or_removing_a_passcode_signs_its_devices_out(self):
+        access = sign_in(self.client, self.org)
+        other = APIClient()
+        sign_in(other, self.org, name='DEMO 另一人', passcode='59302718')
+        access.passcode_hash = make_password('81726354')
+        access.save()
+        self.assertEqual(self.client.get('/api/lottery/dabing-people/').status_code, 401)
+        self.assertEqual(other.get('/api/lottery/dabing-people/').status_code, 200)
+        LotteryAccess.objects.get(name='DEMO 另一人').delete()
+        self.assertEqual(other.get('/api/lottery/dabing-people/').status_code, 401)
+
+    def test_signing_out_forgets_the_device(self):
+        sign_in(self.client, self.org)
+        self.assertEqual(self.client.delete('/api/lottery/session/').status_code, 204)
+        self.assertEqual(self.client.get('/api/lottery/session/').status_code, 401)
+
+
+class LotteryPasscodeCommandTests(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        # The command picks the organization that holds the lottery data.
+        store = DabingStore.objects.create(organization=self.org, name='梅田')
+        person = DabingPerson.objects.create(organization=self.org, name='DEMO')
+        DabingRecord.objects.create(organization=self.org, store=store, person=person, draw_date=date(2026, 8, 1))
+
+    def run_command(self, *args, typed=()):
+        with patch('lottery.management.commands.lottery_passcode.getpass', side_effect=list(typed)):
+            call_command('lottery_passcode', *args, stdout=StringIO())
+
+    def test_creates_changes_and_removes_a_passcode(self):
+        self.run_command('DEMO 妈妈', typed=[PASSCODE, PASSCODE])
+        self.assertEqual(self.client.post('/api/lottery/session/', {'passcode': PASSCODE}, format='json').status_code, 200)
+        self.run_command('DEMO 妈妈', typed=['59302718', '59302718'])
+        self.assertEqual(LotteryAccess.objects.get().organization, self.org)
+        self.assertEqual(self.client.post('/api/lottery/session/', {'passcode': PASSCODE}, format='json').status_code, 400)
+        self.run_command('DEMO 妈妈', '--remove')
+        self.assertEqual(LotteryAccess.objects.count(), 0)
+
+    def test_asks_again_until_the_passcode_is_usable(self):
+        weak = ['', '1234', '12345678', '11112222', 'abcdefgh']
+        self.run_command('DEMO 妈妈', typed=[*weak, PASSCODE, '70418264', PASSCODE, PASSCODE])
+        self.assertEqual(self.client.post('/api/lottery/session/', {'passcode': PASSCODE}, format='json').status_code, 200)
+
+        self.run_command('DEMO 爸爸', typed=[PASSCODE, '59302718', '59302718'])
+        self.assertEqual(self.client.post('/api/lottery/session/', {'passcode': PASSCODE}, format='json').data, {'name': 'DEMO 妈妈'})
+        self.assertEqual(LotteryAccess.objects.count(), 2)
+
+    def test_cancelling_changes_nothing(self):
+        for stop in (KeyboardInterrupt, EOFError):
+            with self.assertRaises(CommandError):
+                self.run_command('DEMO 妈妈', typed=['1234', stop])
+        self.assertEqual(LotteryAccess.objects.count(), 0)
 
 
 class LotteryWorkflowTests(ApiTestCase):
     def setUp(self):
         super().setUp()
-        self.login_as(self.admin)
+        sign_in(self.client, self.org)
 
     def test_dabing_stores_are_seeded_separately_from_operational_branches(self):
         response = self.client.get('/api/lottery/dabing-stores/?is_active=true')
@@ -56,6 +165,28 @@ class LotteryWorkflowTests(ApiTestCase):
         duplicate = self.client.post('/api/lottery/kyoto-records/', {'batch': batch.id, 'person': person.id}, format='json')
         self.assertEqual(duplicate.status_code, 400)
 
+    def test_kyoto_results_mark_who_was_drawn(self):
+        batch = KyotoDrawBatch.objects.create(
+            organization=self.org, draw_start_date=date(2026, 8, 14), draw_end_date=date(2026, 8, 16), publish_date=date(2026, 8, 27),
+        )
+        a, b, c = (
+            KyotoRecord.objects.create(
+                organization=self.org, batch=batch, phone_snapshot=f'0905555000{n}',
+                person=KyotoPerson.objects.create(organization=self.org, name=f'DEMO {n}'),
+            ) for n in range(3)
+        )
+        url = '/api/lottery/kyoto-records/results/'
+        winners = lambda: {row['id'] for row in self.client.get('/api/lottery/kyoto-records/').data if row['won']}
+        self.assertEqual(winners(), set())
+        self.assertEqual(self.client.post(url, {'won': [a.id, b.id]}, format='json').status_code, 204)
+        self.assertEqual(winners(), {a.id, b.id})
+        self.assertEqual(self.client.post(url, {'won': [c.id], 'not_won': [a.id]}, format='json').status_code, 204)
+        self.assertEqual(winners(), {b.id, c.id})
+        # Nothing is saved when one of the entries is wrong.
+        for body in ({'won': [a.id, 999999]}, {'won': [a.id], 'not_won': [a.id]}, {'won': 'x'}):
+            self.assertEqual(self.client.post(url, body, format='json').status_code, 400, body)
+        self.assertEqual(winners(), {b.id, c.id})
+
     def test_dabing_records_filter_by_date_range_and_name_search(self):
         store = DabingStore.objects.create(organization=self.org, name='梅田', sort_order=1)
         alice = DabingPerson.objects.create(organization=self.org, name='DEMO Alice', phone='09011112222')
@@ -98,22 +229,74 @@ class LotteryWorkflowTests(ApiTestCase):
         self.assertEqual(len(by_name.data), 2)
         self.assertTrue(all(row['person_name'] == 'DEMO Carol' for row in by_name.data))
 
-    def test_staff_account_can_use_shared_lottery_workspace(self):
-        self.login_as(self.staff_user)
+    def test_months_with_records_are_listed_newest_first(self):
+        store = DabingStore.objects.create(organization=self.org, name='梅田')
+        person = DabingPerson.objects.create(organization=self.org, name='DEMO')
+        for day in (date(2025, 12, 31), date(2026, 9, 1), date(2026, 9, 30)):
+            DabingRecord.objects.create(organization=self.org, store=store, person=person, draw_date=day)
+        response = self.client.get('/api/lottery/dabing-records/months/')
+        self.assertEqual(response.data, [{'month': '2026-09', 'count': 2}, {'month': '2025-12', 'count': 1}])
+
+    def test_people_report_when_they_were_last_used(self):
+        store = DabingStore.objects.create(organization=self.org, name='梅田')
+        person = DabingPerson.objects.create(organization=self.org, name='DEMO Used')
+        for day in (date(2026, 8, 1), date(2026, 9, 5)):
+            DabingRecord.objects.create(organization=self.org, store=store, person=person, draw_date=day)
+        batch = KyotoDrawBatch.objects.create(
+            organization=self.org, draw_start_date=date(2026, 8, 14), draw_end_date=date(2026, 8, 16), publish_date=date(2026, 8, 27),
+        )
+        kyoto = KyotoPerson.objects.create(organization=self.org, name='DEMO Kyoto')
+        KyotoRecord.objects.create(organization=self.org, batch=batch, person=kyoto)
+
+        self.assertEqual(self.client.get('/api/lottery/dabing-people/').data[0]['last_used'], '2026-09-05')
+        self.assertEqual(self.client.get('/api/lottery/kyoto-people/').data[0]['last_used'], '2026-08-27')
+        created = self.client.post('/api/lottery/dabing-people/', {'name': 'DEMO New'}, format='json')
+        self.assertEqual(created.status_code, 201)
+        self.assertIsNone(created.data['last_used'])
+
+    def test_rescheduling_a_record_keeps_snapshots_and_rejects_duplicates(self):
+        store = DabingStore.objects.create(organization=self.org, name='梅田')
+        person = DabingPerson.objects.create(organization=self.org, name='DEMO Move', phone='09000000002')
+        first = DabingRecord.objects.create(
+            organization=self.org, store=store, person=person, draw_date=date(2026, 9, 1), draw_time='3点', phone_snapshot='09000000001',
+        )
+        DabingRecord.objects.create(organization=self.org, store=store, person=person, draw_date=date(2026, 9, 2), draw_time='3点')
+        url = f'/api/lottery/dabing-records/{first.id}/'
+
+        clash = self.client.patch(url, {'draw_date': '2026-09-02'}, format='json')
+        self.assertEqual(clash.status_code, 400)
+        self.assertIn('record-already-exists', str(clash.data))
+
+        moved = self.client.patch(url, {'draw_date': '2026-09-02', 'draw_time': '4点'}, format='json')
+        self.assertEqual(moved.status_code, 200)
+        first.refresh_from_db()
+        self.assertEqual((first.draw_date, first.draw_time), (date(2026, 9, 2), '4点'))
+        self.assertEqual(first.phone_snapshot, '09000000001')
+
+        store.is_active = False
+        store.save()
+        self.assertEqual(self.client.patch(url, {'draw_time': '5点'}, format='json').status_code, 200)
+
+    def test_records_show_who_entered_them(self):
         store = DabingStore.objects.create(organization=self.org, name='共享店铺')
         person = DabingPerson.objects.create(organization=self.org, name='DEMO/TEST 多用户')
         response = self.client.post('/api/lottery/dabing-records/', {
             'store': store.id, 'person': person.id, 'draw_date': '2026-08-31', 'draw_time': '10点',
         }, format='json')
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.data['created_by_name'], self.staff_user.username)
+        self.assertEqual(response.data['created_by_name'], 'DEMO 记录人')
+
+        DabingRecord.objects.create(organization=self.org, store=store, person=person, draw_date=date(2026, 8, 1), created_by=self.admin)
+        DabingRecord.objects.create(organization=self.org, store=store, person=person, draw_date=date(2026, 7, 1))
+        rows = self.client.get('/api/lottery/dabing-records/').data
+        self.assertEqual([row['created_by_name'] for row in rows], ['DEMO 记录人', self.admin.username, None])
 
 
 class LotteryOrganizationIsolationTests(TwoOrganizationApiTestCase):
     def test_organization_cannot_read_or_write_another_organizations_lottery_data(self):
         foreign_store = DabingStore.objects.create(organization=self.org_b, name='B店')
         foreign_person = DabingPerson.objects.create(organization=self.org_b, name='B人员')
-        self.login_as(self.admin_a)
+        sign_in(self.client, self.org_a)
         response = self.client.get('/api/lottery/dabing-stores/')
         self.assertEqual(response.status_code, 200)
         self.assertNotIn('B店', [row['name'] for row in response.data])
@@ -123,3 +306,14 @@ class LotteryOrganizationIsolationTests(TwoOrganizationApiTestCase):
         }, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertEqual(DabingRecord.objects.count(), 0)
+
+        foreign_record = KyotoRecord.objects.create(
+            organization=self.org_b, person=KyotoPerson.objects.create(organization=self.org_b, name='B京都'),
+            batch=KyotoDrawBatch.objects.create(
+                organization=self.org_b, draw_start_date=date(2026, 8, 14), draw_end_date=date(2026, 8, 16), publish_date=date(2026, 8, 27),
+            ),
+        )
+        response = self.client.post('/api/lottery/kyoto-records/results/', {'won': [foreign_record.id]}, format='json')
+        self.assertEqual(response.status_code, 400)
+        foreign_record.refresh_from_db()
+        self.assertFalse(foreign_record.won)

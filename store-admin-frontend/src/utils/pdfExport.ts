@@ -1,5 +1,6 @@
 import jsPDF from 'jspdf'
 import html2canvas from 'html2canvas'
+import { encode as encodePng } from 'fast-png'
 
 const A4_WIDTH_MM = 210
 const A4_HEIGHT_MM = 297
@@ -21,7 +22,7 @@ export function estimateUnshrunkHeightPx(widthPx: number): number {
   return USABLE_HEIGHT_MM * (widthPx / USABLE_WIDTH_MM)
 }
 
-function computeImagePlacement(canvas: HTMLCanvasElement) {
+function computeImagePlacement(canvas: { width: number; height: number }) {
   const canvasAspectRatio = canvas.height / canvas.width
   let renderWidthMm = USABLE_WIDTH_MM
   let renderHeightMm = renderWidthMm * canvasAspectRatio
@@ -41,6 +42,37 @@ function computeImagePlacement(canvas: HTMLCanvasElement) {
 // the (already-small) table text for a much smaller file.
 async function rasterize(element: HTMLElement) {
   return html2canvas(element, { scale: 1.5, backgroundColor: '#ffffff' })
+}
+
+export interface PdfPagesOptions {
+  /** For pages of black text on white: print resolution (about 290 dpi) and
+   * no JPEG blur. Colors come out as 16 shades of grey, which is what keeps
+   * these files smaller than the blurrier JPEG ones. */
+  sharpText?: boolean
+}
+
+async function rasterizeSharp(element: HTMLElement) {
+  const canvas = await html2canvas(element, {
+    scale: 3,
+    backgroundColor: '#ffffff',
+    // Only this page is copied, not the app and the other pages as well: the
+    // time must not grow with the square of the number of pages.
+    ignoreElements: (node) => document.body.contains(node) && !node.contains(element) && !element.contains(node),
+  })
+  const { width, height } = canvas
+  const pixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data
+  const rowBytes = Math.ceil(width / 2)
+  const data = new Uint8Array(rowBytes * height)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const at = (y * width + x) * 4
+      const grey = Math.round((pixels[at]! * 0.299 + pixels[at + 1]! * 0.587 + pixels[at + 2]! * 0.114) / 17)
+      data[y * rowBytes + (x >> 1)]! |= x % 2 ? grey : grey << 4
+    }
+  }
+  // Free the pixels now: phones cap the memory all canvases may hold.
+  canvas.width = 0
+  return { width, height, png: encodePng({ width, height, data, depth: 4, channels: 1 }, { zlib: { level: 1 } }) }
 }
 
 /**
@@ -66,12 +98,19 @@ export async function downloadElementAsPdf(element: HTMLElement, filename: strin
  * longer than one page (see renderOffscreenPagesToPdf) rather than a
  * document being forced onto extra blank pages.
  */
-export async function downloadElementsAsPdf(elements: HTMLElement[], filename: string) {
+export async function downloadElementsAsPdf(elements: HTMLElement[], filename: string, options: PdfPagesOptions = {}) {
   const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' })
   for (const [index, element] of elements.entries()) {
+    if (index > 0) pdf.addPage()
+    if (options.sharpText) {
+      const image = await rasterizeSharp(element)
+      const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(image)
+      // Without a compression level jsPDF stores the pixels as they are: 3 MB a page.
+      pdf.addImage(image.png, 'PNG', xOffset, yOffset, renderWidthMm, renderHeightMm, undefined, 'FAST')
+      continue
+    }
     const canvas = await rasterize(element)
     const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas)
-    if (index > 0) pdf.addPage()
     pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', xOffset, yOffset, renderWidthMm, renderHeightMm)
   }
   pdf.save(filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
@@ -153,6 +192,7 @@ export async function renderOffscreenPagesToPdf(
   filename: string,
   widthPx: number,
   build: (addPage: () => HTMLDivElement) => void,
+  options: PdfPagesOptions = {},
 ) {
   const host = document.createElement('div')
   host.style.position = 'fixed'
@@ -160,7 +200,7 @@ export async function renderOffscreenPagesToPdf(
   host.style.left = '-99999px'
   document.body.appendChild(host)
   try {
-    await downloadElementsAsPdf(buildPagesInHost(host, widthPx, build), filename)
+    await downloadElementsAsPdf(buildPagesInHost(host, widthPx, build), filename, options)
   } finally {
     document.body.removeChild(host)
   }

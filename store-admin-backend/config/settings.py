@@ -199,6 +199,9 @@ REST_FRAMEWORK = {
         # target regardless of source IP.
         'login_ip': '30/min',
         'login_account': '8/min',
+        # The passcode of /lottery — see lottery/access.py.
+        'lottery_passcode_ip': '20/hour',
+        'lottery_passcode_total': '60/hour',
     },
 }
 

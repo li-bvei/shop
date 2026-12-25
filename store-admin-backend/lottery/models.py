@@ -2,6 +2,29 @@ from django.conf import settings
 from django.db import models
 
 
+class LotteryAccess(models.Model):
+    """One person who may open /lottery, identified by a passcode of their
+    own. Not a shop account: see lottery/access.py."""
+
+    # Whose lottery data the passcode opens.
+    organization = models.ForeignKey('organizations.Organization', on_delete=models.PROTECT, related_name='lottery_accesses')
+    name = models.CharField(max_length=30)
+    passcode_hash = models.CharField(max_length=128)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    # Read by DRF's IsAuthenticated when this is request.user.
+    is_authenticated = True
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['organization', 'name'], name='unique_lottery_access_name'),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
 class DabingStore(models.Model):
     """A store used only by the 大饼 lottery workflow.
 
@@ -65,7 +88,9 @@ class DabingRecord(models.Model):
     source_sheet = models.CharField(max_length=100, blank=True)
     source_row = models.PositiveIntegerField(null=True, blank=True)
     source_payload = models.JSONField(default=dict, blank=True)
+    # created_by: entered with a shop account, before the page had its own passcodes.
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_dabing_records')
+    entered_by = models.ForeignKey(LotteryAccess, on_delete=models.SET_NULL, null=True, blank=True, related_name='dabing_records')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -123,17 +148,20 @@ class KyotoDrawBatch(models.Model):
 
 
 class KyotoRecord(models.Model):
-    """One 京都愛電王 winner tied to a draw batch."""
+    """One 京都愛電王 entry in a draw batch; `won` once it has been drawn."""
 
     organization = models.ForeignKey('organizations.Organization', on_delete=models.PROTECT, related_name='kyoto_records')
     batch = models.ForeignKey(KyotoDrawBatch, on_delete=models.PROTECT, related_name='records')
     person = models.ForeignKey(KyotoPerson, on_delete=models.PROTECT, related_name='records')
     phone_snapshot = models.CharField(max_length=30, blank=True)
     quantity = models.PositiveIntegerField(null=True, blank=True)
+    won = models.BooleanField(default=False)
     source_sheet = models.CharField(max_length=100, blank=True)
     source_row = models.PositiveIntegerField(null=True, blank=True)
     source_payload = models.JSONField(default=dict, blank=True)
+    # created_by: entered with a shop account, before the page had its own passcodes.
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_kyoto_records')
+    entered_by = models.ForeignKey(LotteryAccess, on_delete=models.SET_NULL, null=True, blank=True, related_name='kyoto_records')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

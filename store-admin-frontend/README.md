@@ -117,12 +117,18 @@ npm run test:schedule-save # partial batch-save reconciliation test
 | `/scheduling` | admin, branch | month-only flow; hall table above kitchen table, date rows × employee columns; left-click cycles a cell forward (休→上午→下午→全日), right-click cycles it backward so any state is a single click away; partial-save preservation; publish + actual-work confirmation, where the delete action either hard-deletes an unlinked ad-hoc record or marks a shift-linked one absent (see backend README's scheduling section for why) |
 | `/wages` | admin, branch | simple monthly table: confirmed actual hours × hourly rate + inline transportation + bonus; no user-visible wage-rule/month-closing creation |
 | `/promotions` | admin, branch | loyalty-card campaign admin (`promotions` app): campaigns / customers / check-in + draw records / risk flags / monthly report tabs; prize-pool drawer + milestones (writes admin-only); store-QR generator |
-| `/lottery` | admin, branch, staff | standalone lottery-record entry (`lottery` app): 大饼 / 京都愛電王 winner logging + Excel export. **No sidebar item — reach it by URL** |
 | `/settings` | admin, branch | branch management, account management (incl. staff account creation), payment method master data with drag-to-reorder |
 | `/my-availability` | staff | submit availability wishes for an open schedule period |
 | `/my-shifts` | staff | read-only view of own published shifts |
 | `/my-wages` | staff | own wage results + printable personal payslip |
 | `/my-password` | staff | self password change |
+
+### Personal lottery tool (outside `AppShell`, not a shop feature)
+
+`/lottery` — 大饼 / 京都爱电王 records: who draws what, where and when. **Reached by URL only.** It has its own
+numeric passcode (`src/api/lotteryHttp.ts`, `components/lottery/LotteryLock.vue`): shop accounts do not open it and it
+never touches the shop login. Built for older users on a phone — 18px+ text, 56px+ buttons with words on them, nothing
+that needs a swipe; keep it that way. Styles: `assets/styles/lottery.css` (`lt-` classes).
 
 ### Full-screen kiosk (outside `AppShell` — no admin chrome)
 

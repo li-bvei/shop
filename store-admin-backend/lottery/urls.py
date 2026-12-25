@@ -1,3 +1,4 @@
+from django.urls import path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
@@ -7,6 +8,7 @@ from .views import (
     KyotoDrawBatchViewSet,
     KyotoPersonViewSet,
     KyotoRecordViewSet,
+    LotterySessionView,
 )
 
 router = DefaultRouter()
@@ -17,4 +19,7 @@ router.register('lottery/kyoto-people', KyotoPersonViewSet, basename='lottery-ky
 router.register('lottery/kyoto-batches', KyotoDrawBatchViewSet, basename='lottery-kyoto-batch')
 router.register('lottery/kyoto-records', KyotoRecordViewSet, basename='lottery-kyoto-record')
 
-urlpatterns = router.urls
+urlpatterns = [
+    path('lottery/session/', LotterySessionView.as_view(), name='lottery-session'),
+    *router.urls,
+]

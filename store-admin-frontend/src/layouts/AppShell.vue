@@ -13,7 +13,6 @@ const { t } = useI18n()
 const auth = useAuthStore()
 
 const routeTitleKeys: Record<string, string> = {
-  lottery: 'lottery.pageTitle',
   promotions: 'promotions.pageTitle',
   'daily-report': 'dailyReport.pageTitle',
   purchasing: 'purchasing.pageTitle',

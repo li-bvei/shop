@@ -29,7 +29,7 @@
   ```
 
 - 部署前数据库备份：服务器 `/root/shop-backups/shop-before-bf949f7-20261227-214238.sql.gz`（导入京都数据之前）（用 `ssh … 'bash -s' < 脚本` 时，`docker compose exec -T` 要加 `</dev/null`，否则会读掉脚本剩下的部分）。
-- 回滚（服务器上保留了旧镜像 `2aa6a1d`、`0971230`、`bc6bab8`）。数据库不用退回，但 `lottery_kyotodrawbatch.products`、`lottery_kyotorecord.won_products` 不能为空且没有数据库默认值，旧版本新增京都抽选和记录会报错，其他功能不受影响：
+- 回滚（服务器上保留了旧镜像 `2aa6a1d`、`0971230`、`bc6bab8`）。数据库不用退回：`lottery 0005` 的两个字段有数据库默认值，退回 `2aa6a1d` 仍可正常新增记录。退回更早的版本时，新增京都记录会报错（`lottery_kyotorecord.won` 不能为空且没有默认值）：
 
   ```bash
   cd /www/wwwroot/shop && docker tag shop-backend:2aa6a1d shop-backend:latest && docker tag shop-frontend:2aa6a1d shop-frontend:latest && docker compose up -d --no-build backend frontend

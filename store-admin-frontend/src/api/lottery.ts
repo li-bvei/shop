@@ -56,6 +56,8 @@ export interface KyotoDrawBatch {
   publishDate: string
   label: string
   displayLabel: string
+  /** What is drawn this time: '1号', 'OP-18'… */
+  products: string[]
   isActive: boolean
 }
 
@@ -72,6 +74,8 @@ export interface KyotoRecord {
   phoneLastFour: string
   quantity: number | null
   won: boolean
+  /** Which of the batch's products; empty when the batch names none. */
+  wonProducts: string[]
   createdByName: string | null
   createdAt: string
 }
@@ -83,10 +87,10 @@ interface DabingRecordDto {
   phone: string; contact: string; phone_last_four: string; mobile_model: string; birthday: string | null; created_by_name: string | null; created_at: string
 }
 interface KyotoPersonDto { id: number; name: string; phone: string; phone_last_four: string; note: string; is_active: boolean; last_used: string | null }
-interface KyotoBatchDto { id: number; draw_start_date: string; draw_end_date: string; publish_date: string; label: string; display_label: string; is_active: boolean }
+interface KyotoBatchDto { id: number; draw_start_date: string; draw_end_date: string; publish_date: string; label: string; display_label: string; products: string[]; is_active: boolean }
 interface KyotoRecordDto {
   id: number; batch: number; batch_label: string; draw_start_date: string; draw_end_date: string; publish_date: string;
-  person: number; person_name: string; phone: string; phone_last_four: string; quantity: number | null; won: boolean; created_by_name: string | null; created_at: string
+  person: number; person_name: string; phone: string; phone_last_four: string; quantity: number | null; won: boolean; won_products: string[]; created_by_name: string | null; created_at: string
 }
 
 function fromDabingStore(dto: DabingStoreDto): DabingStore {
@@ -106,11 +110,11 @@ function fromKyotoPerson(dto: KyotoPersonDto): KyotoPerson {
 }
 
 function fromKyotoBatch(dto: KyotoBatchDto): KyotoDrawBatch {
-  return { id: String(dto.id), drawStartDate: dto.draw_start_date, drawEndDate: dto.draw_end_date, publishDate: dto.publish_date, label: dto.label, displayLabel: dto.display_label, isActive: dto.is_active }
+  return { id: String(dto.id), drawStartDate: dto.draw_start_date, drawEndDate: dto.draw_end_date, publishDate: dto.publish_date, label: dto.label, displayLabel: dto.display_label, products: dto.products, isActive: dto.is_active }
 }
 
 function fromKyotoRecord(dto: KyotoRecordDto): KyotoRecord {
-  return { id: String(dto.id), batchId: String(dto.batch), batchLabel: dto.batch_label, drawStartDate: dto.draw_start_date, drawEndDate: dto.draw_end_date, publishDate: dto.publish_date, personId: String(dto.person), personName: dto.person_name, phone: dto.phone, phoneLastFour: dto.phone_last_four, quantity: dto.quantity, won: dto.won, createdByName: dto.created_by_name, createdAt: dto.created_at }
+  return { id: String(dto.id), batchId: String(dto.batch), batchLabel: dto.batch_label, drawStartDate: dto.draw_start_date, drawEndDate: dto.draw_end_date, publishDate: dto.publish_date, personId: String(dto.person), personName: dto.person_name, phone: dto.phone, phoneLastFour: dto.phone_last_four, quantity: dto.quantity, won: dto.won, wonProducts: dto.won_products, createdByName: dto.created_by_name, createdAt: dto.created_at }
 }
 
 export async function fetchDabingStores(): Promise<DabingStore[]> {
@@ -198,14 +202,28 @@ export async function fetchKyotoBatches(): Promise<KyotoDrawBatch[]> {
   return rows.map(fromKyotoBatch)
 }
 
-export async function createKyotoBatch(payload: { drawStartDate: string; drawEndDate: string; publishDate: string; label: string }): Promise<KyotoDrawBatch> {
-  const dto = await http.post<KyotoBatchDto>('/lottery/kyoto-batches/', { draw_start_date: payload.drawStartDate, draw_end_date: payload.drawEndDate, publish_date: payload.publishDate, label: payload.label, is_active: true })
-  return fromKyotoBatch(dto)
+export interface KyotoBatchInput {
+  drawStartDate: string
+  drawEndDate: string
+  publishDate: string
+  label: string
+  products: string[]
+  /** Person ids entering / leaving the batch, saved together with it. */
+  addPeople: string[]
+  removePeople: string[]
 }
 
-export async function updateKyotoBatch(id: string, payload: { drawStartDate: string; drawEndDate: string; publishDate: string; label: string }): Promise<KyotoDrawBatch> {
-  const dto = await http.patch<KyotoBatchDto>(`/lottery/kyoto-batches/${id}/`, { draw_start_date: payload.drawStartDate, draw_end_date: payload.drawEndDate, publish_date: payload.publishDate, label: payload.label })
-  return fromKyotoBatch(dto)
+const toKyotoBatch = (payload: KyotoBatchInput) => ({
+  draw_start_date: payload.drawStartDate, draw_end_date: payload.drawEndDate, publish_date: payload.publishDate, label: payload.label,
+  products: payload.products, add_people: payload.addPeople.map(Number), remove_people: payload.removePeople.map(Number),
+})
+
+export async function createKyotoBatch(payload: KyotoBatchInput): Promise<KyotoDrawBatch> {
+  return fromKyotoBatch(await http.post<KyotoBatchDto>('/lottery/kyoto-batches/', { ...toKyotoBatch(payload), is_active: true }))
+}
+
+export async function updateKyotoBatch(id: string, payload: KyotoBatchInput): Promise<KyotoDrawBatch> {
+  return fromKyotoBatch(await http.patch<KyotoBatchDto>(`/lottery/kyoto-batches/${id}/`, toKyotoBatch(payload)))
 }
 
 export async function fetchKyotoRecords(
@@ -221,14 +239,14 @@ export async function fetchKyotoRecords(
   return rows.map(fromKyotoRecord)
 }
 
-export async function createKyotoRecord(payload: { batchId: string; personId: string }): Promise<KyotoRecord> {
-  const dto = await http.post<KyotoRecordDto>('/lottery/kyoto-records/', { batch: payload.batchId, person: payload.personId })
-  return fromKyotoRecord(dto)
-}
+/** `product` is '' for a batch that names no products. */
+export interface KyotoProductResult { product: string; won: string[]; notWon: string[] }
 
 /** Entries in neither list keep their result. */
-export async function saveKyotoResults(changes: { won: string[]; notWon: string[] }): Promise<void> {
-  await http.post('/lottery/kyoto-records/results/', { won: changes.won.map(Number), not_won: changes.notWon.map(Number) })
+export async function saveKyotoResults(results: KyotoProductResult[]): Promise<void> {
+  await http.post('/lottery/kyoto-records/results/', {
+    results: results.map((row) => ({ product: row.product, won: row.won.map(Number), not_won: row.notWon.map(Number) })),
+  })
 }
 
 export async function deleteKyotoRecord(id: string): Promise<void> {

@@ -84,10 +84,20 @@ class KyotoPersonSerializer(serializers.ModelSerializer):
 
 class KyotoDrawBatchSerializer(serializers.ModelSerializer):
     display_label = serializers.ReadOnlyField()
+    products = serializers.ListField(child=serializers.CharField(max_length=50), required=False)
+    # Person ids: who enters or leaves the batch, saved together with it.
+    add_people = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=False)
+    remove_people = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=False)
 
     class Meta:
         model = KyotoDrawBatch
-        fields = ['id', 'draw_start_date', 'draw_end_date', 'publish_date', 'label', 'display_label', 'is_active']
+        fields = [
+            'id', 'draw_start_date', 'draw_end_date', 'publish_date', 'label', 'display_label', 'products', 'is_active',
+            'add_people', 'remove_people',
+        ]
+
+    def validate_products(self, value):
+        return list(dict.fromkeys(value))
 
     def validate(self, attrs):
         start = attrs.get('draw_start_date', getattr(self.instance, 'draw_start_date', None))
@@ -111,10 +121,10 @@ class KyotoRecordSerializer(serializers.ModelSerializer):
         model = KyotoRecord
         fields = [
             'id', 'batch', 'batch_label', 'draw_start_date', 'draw_end_date', 'publish_date',
-            'person', 'person_name', 'phone', 'phone_last_four', 'quantity', 'won', 'created_by_name', 'created_at',
+            'person', 'person_name', 'phone', 'phone_last_four', 'quantity', 'won', 'won_products', 'created_by_name', 'created_at',
         ]
-        # won: set through kyoto-records/results/ only.
-        read_only_fields = ['won', 'batch_label', 'draw_start_date', 'draw_end_date', 'publish_date', 'phone', 'phone_last_four', 'created_by_name']
+        # won, won_products: set through kyoto-records/results/ only.
+        read_only_fields = ['won', 'won_products', 'batch_label', 'draw_start_date', 'draw_end_date', 'publish_date', 'phone', 'phone_last_four', 'created_by_name']
 
     def get_phone_last_four(self, obj):
         return last_four(obj.phone_snapshot)
@@ -134,7 +144,9 @@ class KyotoRecordSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class KyotoResultsSerializer(serializers.Serializer):
+class KyotoProductResultSerializer(serializers.Serializer):
+    # Blank for a batch that names no products.
+    product = serializers.CharField(allow_blank=True, default='')
     won = serializers.ListField(child=serializers.IntegerField(), default=list)
     not_won = serializers.ListField(child=serializers.IntegerField(), default=list)
 
@@ -142,3 +154,7 @@ class KyotoResultsSerializer(serializers.Serializer):
         if set(attrs['won']) & set(attrs['not_won']):
             raise serializers.ValidationError({'code': ['record-in-both-lists']})
         return attrs
+
+
+class KyotoResultsSerializer(serializers.Serializer):
+    results = KyotoProductResultSerializer(many=True)

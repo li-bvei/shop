@@ -2,7 +2,6 @@ import django_filters
 from django.db import transaction
 from django.db.models import Count, Max, Q
 from django.db.models.functions import ExtractMonth, ExtractYear
-from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -203,6 +202,43 @@ class KyotoDrawBatchViewSet(LotteryViewSet):
     queryset = KyotoDrawBatch.objects.all()
     filterset_fields = ['is_active', 'publish_date']
 
+    @transaction.atomic
+    def perform_create(self, serializer):
+        add, remove = self._people(serializer)
+        batch = serializer.save(organization=self.request.user.organization)
+        self._change_entries(batch, add, remove)
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        add, remove = self._people(serializer)
+        batch = serializer.instance
+        products = serializer.validated_data.get('products', batch.products)
+        dropped = set(batch.products) - set(products)
+        if dropped and any(dropped & set(names) for names in batch.records.values_list('won_products', flat=True)):
+            raise ValidationError({'code': ['product-already-won']})
+        self._change_entries(serializer.save(), add, remove)
+
+    @staticmethod
+    def _people(serializer):
+        return set(serializer.validated_data.pop('add_people', [])), set(serializer.validated_data.pop('remove_people', []))
+
+    def _change_entries(self, batch, add, remove):
+        """People already in the batch are not entered twice; an entry that
+        was drawn cannot be taken out."""
+        organization = self.request.user.organization
+        leaving = batch.records.filter(person_id__in=remove)
+        if leaving.filter(won=True).exists():
+            raise ValidationError({'code': ['entry-already-won']})
+        leaving.delete()
+        people = KyotoPerson.objects.filter(organization=organization, pk__in=add)
+        if len(people) != len(add):
+            raise ValidationError({'code': ['person-outside-organization']})
+        entered = set(batch.records.values_list('person_id', flat=True))
+        KyotoRecord.objects.bulk_create([
+            KyotoRecord(organization=organization, batch=batch, person=person, phone_snapshot=person.phone, entered_by=self.request.user)
+            for person in people if person.pk not in entered
+        ])
+
 
 class KyotoRecordFilter(django_filters.FilterSet):
     """`batch` keeps the single-batch view; `publish_from` / `publish_to`
@@ -231,18 +267,38 @@ class KyotoRecordViewSet(LotteryViewSet):
 
     @action(detail=False, methods=['post'])
     def results(self, request):
-        """Who was drawn: {won: [ids], not_won: [ids]}, saved together or not
-        at all. Entries in neither list keep their result, so two people can
-        record results at the same time."""
+        """Who was drawn: {results: [{product, won: [ids], not_won: [ids]}]},
+        saved together or not at all. Entries in neither list keep their
+        result, so two people can record results at the same time."""
         serializer = KyotoResultsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        won, not_won = set(serializer.validated_data['won']), set(serializer.validated_data['not_won'])
+        results = serializer.validated_data['results']
+        ids = {pk for row in results for pk in (*row['won'], *row['not_won'])}
         with transaction.atomic():
-            if self.get_queryset().filter(pk__in=won | not_won).count() != len(won | not_won):
+            rows = self.get_queryset().select_related(None).prefetch_related('batch').select_for_update().filter(pk__in=ids)
+            records = {row.pk: row for row in rows}
+            if len(records) != len(ids):
                 raise ValidationError({'code': ['record-not-found']})
-            for ids, value in ((won, True), (not_won, False)):
-                self.get_queryset().filter(pk__in=ids).update(won=value, updated_at=timezone.now())
+            for row in results:
+                for won, pks in ((True, row['won']), (False, row['not_won'])):
+                    for pk in pks:
+                        self._set_result(records[pk], row['product'], won)
+            for record in records.values():
+                record.save(update_fields=['won', 'won_products', 'updated_at'])
         return Response(status=204)
+
+    @staticmethod
+    def _set_result(record, product, won):
+        if not product:
+            record.won = won
+            if not won:
+                record.won_products = []
+            return
+        if product not in record.batch.products:
+            raise ValidationError({'code': ['product-not-in-batch']})
+        names = {*record.won_products, product} if won else {*record.won_products} - {product}
+        record.won_products = [name for name in record.batch.products if name in names]
+        record.won = bool(record.won_products)
 
     def perform_create(self, serializer):
         person = serializer.validated_data['person']

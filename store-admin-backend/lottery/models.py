@@ -132,6 +132,8 @@ class KyotoDrawBatch(models.Model):
     draw_end_date = models.DateField()
     publish_date = models.DateField()
     label = models.CharField(max_length=100, blank=True)
+    # Names of what is drawn for this time, e.g. ["1号", "4号", "OP-18"].
+    products = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -156,6 +158,8 @@ class KyotoRecord(models.Model):
     phone_snapshot = models.CharField(max_length=30, blank=True)
     quantity = models.PositiveIntegerField(null=True, blank=True)
     won = models.BooleanField(default=False)
+    # Which of batch.products; empty when the batch names no products.
+    won_products = models.JSONField(default=list, blank=True)
     source_sheet = models.CharField(max_length=100, blank=True)
     source_row = models.PositiveIntegerField(null=True, blank=True)
     source_payload = models.JSONField(default=dict, blank=True)

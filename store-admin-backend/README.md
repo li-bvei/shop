@@ -404,8 +404,14 @@ nor computes those premiums/adjustments.
 
 - `lottery/access.py`: an HttpOnly, SameSite=Strict cookie limited to `/api/lottery/` keeps a device signed in for 180
   days from its last visit. Changing or removing a passcode signs its devices out. Attempts are limited per IP and in total.
-- `POST /api/lottery/kyoto-records/results/` `{won: [ids], not_won: [ids]}` records who was drawn (`KyotoRecord.won`), all
-  or nothing; entries in neither list keep their result.
+- A 京都 batch carries its product names (`KyotoDrawBatch.products`). `POST` / `PATCH /api/lottery/kyoto-batches/` also takes
+  `add_people` / `remove_people` (person ids): the batch and its entries are saved together. An entry that was drawn, or a
+  product somebody won, cannot be removed.
+- `POST /api/lottery/kyoto-records/results/` `{results: [{product, won: [ids], not_won: [ids]}]}` records who was drawn
+  (`KyotoRecord.won`, `won_products`), all or nothing; entries in neither list keep their result. `product` is blank for a
+  batch that names no products.
+- `python manage.py lottery_import_kyoto [--dry-run] < list.json` corrects 京都 names and adds draws with their results from
+  a checked list. Deletes nothing and can be run again. The list holds real names and numbers: keep it in `db_backups/`.
 - Shop JWTs get 401 on `/api/lottery/`, and the module is not in `common.features` (no per-organization switch).
 
 ## Promotions module (`promotions/`) — loyalty card + lottery

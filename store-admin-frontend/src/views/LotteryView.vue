@@ -218,6 +218,10 @@ const kyotoGroups = computed(() => {
   return [...groups.values()]
 })
 const kyotoShown = computed(() => kyotoGroups.value.flatMap((group) => group.records))
+/** "1号 45 · 4号 45": how many of each product, for the entries given. */
+const productTotals = (rows: KyotoRecord[]) => (currentBatch.value?.products ?? [])
+  .map((name) => `${name} ${rows.filter((row) => row.wonProducts.includes(name)).length}`).join(' · ')
+const wonText = (row: KyotoRecord) => row.wonProducts.join('、') || t('lottery.won')
 
 watch(kyotoBatchId, (value) => {
   if (value) localStorage.setItem('lottery_kyoto_batch', value)
@@ -309,12 +313,9 @@ onBeforeUnmount(() => {
 // ---- new record ----
 const entrySheet = ref<InstanceType<typeof LotteryEntrySheet>>()
 function openEntry(preset: Partial<EntryPreset> = {}) {
-  if (module.value === 'kyoto' && !batches.value.length) return openBatchForm(null)
-  entrySheet.value?.start({
-    date: tab.value === 'records' && dabingView.value === 'day' ? date.value : today.value,
-    batchId: kyotoBatchId.value === ALL_BATCHES ? '' : kyotoBatchId.value,
-    ...preset,
-  })
+  // 京都: a new draw; one more phone goes into the last draw.
+  if (module.value === 'kyoto') return openBatchForm(preset.personIds ? batches.value[0] ?? null : null, preset.personIds)
+  entrySheet.value?.start({ date: tab.value === 'records' && dabingView.value === 'day' ? date.value : today.value, ...preset })
   void openPanel('entry')
 }
 async function onEntrySaved(result: EntryResult) {
@@ -325,21 +326,16 @@ async function onEntrySaved(result: EntryResult) {
   }
   if (!result.ids.length) return notify(t('lottery.allDuplicate'))
   tab.value = 'records'
-  if (result.module === 'dabing') {
-    date.value = result.date
-    selectView('day')
-  } else {
-    kyotoBatchId.value = result.batchId
-  }
+  date.value = result.date
+  selectView('day')
   const text = t('lottery.savedCount', { count: result.ids.length }) + (result.skipped ? t('lottery.skippedCount', { count: result.skipped }) : '')
   notify(text, () => undoEntry(result))
   await panels.close('entry')
   await reloadRecords()
 }
 async function undoEntry(result: EntryResult) {
-  const remove = result.module === 'dabing' ? deleteDabingRecord : deleteKyotoRecord
   try {
-    await Promise.all(result.ids.map((id) => remove(id)))
+    await Promise.all(result.ids.map((id) => deleteDabingRecord(id)))
     notify(t('lottery.undone'))
   } catch (error) { notify(apiErrorText(error, 'lottery.undoFailed')) }
   await reloadRecords()
@@ -372,10 +368,24 @@ async function onResultsSaved(count: number) {
   notify(t('lottery.wonSaved', { count }))
   await guarded(loadKyotoRecords())
 }
+const productsOf = (row: KyotoRecord) => batches.value.find((batch) => batch.id === row.batchId)?.products ?? []
+/** One product of one entry; the sheet stays open for the next product. */
+async function setProductWon(row: KyotoRecord, product: string, won: boolean) {
+  busy.value = true
+  try {
+    await saveKyotoResults([{ product, won: won ? [row.id] : [], notWon: won ? [] : [row.id] }])
+    await guarded(loadKyotoRecords())
+    activeKyoto.value = kyotoRecords.value.find((other) => other.id === row.id) ?? row
+  } catch (error) {
+    notify(apiErrorText(error, 'lottery.saveFailed'))
+  } finally {
+    busy.value = false
+  }
+}
 async function setWon(row: KyotoRecord, won: boolean) {
   busy.value = true
   try {
-    await saveKyotoResults(won ? { won: [row.id], notWon: [] } : { won: [], notWon: [row.id] })
+    await saveKyotoResults([{ product: '', won: won ? [row.id] : [], notWon: won ? [] : [row.id] }])
     await panels.close('record')
     notify(t(won ? 'lottery.markedWon' : 'lottery.unmarkedWon', { name: splitPersonName(row.personName).name }))
     await guarded(loadKyotoRecords())
@@ -462,7 +472,7 @@ async function loadHistory(group: PersonGroup<Person>) {
           id: row.id, date: row.drawDate, text: [row.storeName, row.drawTime, describePhone(row)].filter(Boolean).join(' · '),
         }))
       : (await fetchKyotoRecords({ search })).filter((row) => ids.has(row.personId)).map((row) => ({
-          id: row.id, date: row.publishDate, text: [batchName(row.batchLabel, row.drawStartDate, row.drawEndDate), describePhone(row), row.won ? t('lottery.won') : ''].filter(Boolean).join(' · '),
+          id: row.id, date: row.publishDate, text: [batchName(row.batchLabel, row.drawStartDate, row.drawEndDate), describePhone(row), row.won ? wonText(row) : ''].filter(Boolean).join(' · '),
         }))
     if (activeGroup.value !== group) return
     history.value = rows
@@ -492,24 +502,26 @@ async function onPersonSaved(person: Person, isNew: boolean) {
   const saved = (isNew ? { ...person, lastUsed: latest } : person) as DabingPerson
   list.value = [saved, ...list.value.filter((other) => other.id !== person.id)]
   if (isNew && panels.isOpen('entry')) entrySheet.value?.select(person.id)
+  if (isNew && panels.isOpen('batch')) batchForm.value?.select(person.id)
   notify(t('lottery.personSaved'))
   await panels.close(panels.isOpen('person') ? 'person' : 'form')
 }
 
 // ---- batches ----
 const batchForm = ref<InstanceType<typeof LotteryBatchForm>>()
-async function openBatchForm(batch: KyotoDrawBatch | null) {
+async function openBatchForm(batch: KyotoDrawBatch | null, personIds?: string[]) {
   await panels.close('batches')
-  await panels.close('more')
-  batchForm.value?.start(batch)
+  void batchForm.value?.start(batch, personIds)
   await openPanel('batch')
 }
-async function onBatchSaved(batch: KyotoDrawBatch) {
+async function onBatchSaved(batch: KyotoDrawBatch, count: number) {
   batches.value = [batch, ...batches.value.filter((other) => other.id !== batch.id)].sort((a, b) => b.drawStartDate.localeCompare(a.drawStartDate))
   kyotoBatchId.value = batch.id
+  kyotoView.value = 'all'
+  tab.value = 'records'
   await panels.close('batch')
-  notify(t('lottery.batchSaved'))
-  await guarded(loadKyotoRecords())
+  notify(t('lottery.batchSaved', { count }))
+  await guarded(Promise.all([loadKyotoRecords(), loadPeople()]))
 }
 
 // ---- download: exactly what the screen shows ----
@@ -566,15 +578,15 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
   const rows = kyotoShown.value
   const onlyWon = kyotoView.value === 'won'
   // Before the results are known the column would only be empty.
-  const withResult = !onlyWon && rows.some((row) => row.won)
+  const withResult = rows.some((row) => (onlyWon ? row.wonProducts.length : row.won))
   return {
     title: t(onlyWon ? 'lottery.wonDocumentTitle' : 'lottery.documentTitle', { name: t('lottery.kyoto') }),
     scope: [currentBatchName.value, kyotoKeyword.value.trim()].filter(Boolean),
-    countText: t('lottery.peopleTotal', { people: kyotoGroups.value.length, count: rows.length }),
+    countText: [t('lottery.peopleTotal', { people: kyotoGroups.value.length, count: rows.length }), withResult ? productTotals(rows) : ''].filter(Boolean).join(' · '),
     leadColumns: [{ header: t('lottery.drawPeriod'), width: 26 }, { header: t('lottery.publishDate'), width: 16 }],
     columns: [
       { header: t('lottery.name'), width: 26, pdf: '1fr' }, { header: t('lottery.phone'), width: 20, pdf: '1fr' },
-      ...(withResult ? [{ header: t('lottery.result'), width: 10, pdf: '90px' }] : []),
+      ...(withResult ? [{ header: t(onlyWon ? 'lottery.products' : 'lottery.result'), width: 24, pdf: '1.4fr' }] : []),
     ],
     groups: groupRows(rows, (row) => row.batchId)
       .sort((a, b) => b[0]!.drawStartDate.localeCompare(a[0]!.drawStartDate))
@@ -583,7 +595,7 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
         return {
           heading: `${t('lottery.drawPeriod')} ${daySpan(drawStartDate, drawEndDate, '')} · ${t('lottery.publishOn', { day: longDay(publishDate, '') })}`,
           lead: [`${drawStartDate}〜${drawEndDate}`, publishDate],
-          rows: records.map((row) => [row.personName, row.phone, ...(withResult ? [row.won ? t('lottery.won') : ''] : [])]),
+          rows: records.map((row) => [row.personName, row.phone, ...(withResult ? [row.won ? wonText(row) : ''] : [])]),
         }
       }),
   }
@@ -699,17 +711,18 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
             <button type="button" :aria-pressed="kyotoView === 'all'" @click="kyotoView = 'all'">{{ t('lottery.viewEntries', { count: kyotoRecords.length }) }}</button>
             <button type="button" :aria-pressed="kyotoView === 'won'" @click="kyotoView = 'won'">{{ t('lottery.viewWon', { count: wonCount }) }}</button>
           </div>
+          <button v-if="kyotoView === 'all' && currentBatch" type="button" class="lt-btn is-wide is-big" @click="openBatchForm(currentBatch)"><el-icon :size="22"><Edit /></el-icon>{{ t('lottery.editBatch') }}</button>
           <button v-if="kyotoView === 'won' && currentBatch && kyotoRecords.length" type="button" class="lt-btn is-wide is-big" :class="{ 'is-primary': !wonCount }" @click="openPanel('results')"><el-icon :size="22"><Trophy /></el-icon>{{ t(wonCount ? 'lottery.changeWon' : 'lottery.recordWon') }}</button>
           <label v-if="kyotoView === 'all' || wonCount" class="lt-search"><el-icon :size="24"><Search /></el-icon>
             <input v-model="kyotoKeyword" type="search" enterkeyhint="search" autocomplete="off" :placeholder="t('lottery.findPerson')" :aria-label="t('lottery.findPerson')">
           </label>
           <div v-if="kyotoShown.length" class="lt-day-head">
-            <p><strong>{{ t('lottery.peopleTotal', { people: kyotoGroups.length, count: kyotoShown.length }) }}</strong></p>
+            <p><strong>{{ t('lottery.peopleTotal', { people: kyotoGroups.length, count: kyotoShown.length }) }}</strong><span v-if="kyotoView === 'won' && currentBatch?.products.length" class="lt-count">{{ productTotals(kyotoShown) }}</span></p>
           </div>
           <LotteryDownloadBar v-if="kyotoShown.length" :busy="downloading" @download="downloadKyoto" />
           <div v-if="kyotoView === 'won' && kyotoShown.length" class="lt-rows">
             <button v-for="row in kyotoShown" :key="row.id" type="button" class="lt-row" @click="openKyotoRecord(row)">
-              <span class="lt-row-main"><strong>{{ splitPersonName(row.personName).name || t('lottery.unnamed') }}</strong><strong>{{ row.phone || t('lottery.noPhone') }}</strong><span v-if="!currentBatch">{{ batchName(row.batchLabel, row.drawStartDate, row.drawEndDate) }}</span></span>
+              <span class="lt-row-main"><strong>{{ splitPersonName(row.personName).name || t('lottery.unnamed') }}</strong><strong>{{ row.phone || t('lottery.noPhone') }}</strong><em v-if="row.wonProducts.length">{{ wonText(row) }}</em><span v-if="!currentBatch">{{ batchName(row.batchLabel, row.drawStartDate, row.drawEndDate) }}</span></span>
               <el-icon :size="22"><ArrowRight /></el-icon>
             </button>
           </div>
@@ -719,12 +732,12 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
                 type="button" class="lt-row" :aria-expanded="group.records.length > 1 ? openName === group.key : undefined"
                 @click="group.records.length > 1 ? (openName = openName === group.key ? '' : group.key) : openKyotoRecord(group.records[0]!)"
               >
-                <span class="lt-row-main"><strong>{{ group.name }}</strong><span>{{ group.records.length > 1 ? t('lottery.recordTotal', { count: group.records.length }) : describePhone(group.records[0]!) }}</span><em v-if="group.records.some((row) => row.won)">{{ group.records.length > 1 ? t('lottery.viewWon', { count: group.records.filter((row) => row.won).length }) : t('lottery.won') }}</em></span>
+                <span class="lt-row-main"><strong>{{ group.name }}</strong><span>{{ group.records.length > 1 ? t('lottery.recordTotal', { count: group.records.length }) : describePhone(group.records[0]!) }}</span><em v-if="group.records.some((row) => row.won)">{{ group.records.length > 1 ? t('lottery.viewWon', { count: group.records.filter((row) => row.won).length }) : wonText(group.records[0]!) }}</em></span>
                 <el-icon :size="22"><component :is="group.records.length === 1 ? ArrowRight : openName === group.key ? ArrowUp : ArrowDown" /></el-icon>
               </button>
               <template v-if="group.records.length > 1 && openName === group.key">
                 <button v-for="row in group.records" :key="row.id" type="button" class="lt-row is-sub" @click="openKyotoRecord(row)">
-                  <span class="lt-row-main"><strong>{{ describePhone(row) }}</strong><span v-if="!currentBatch">{{ batchName(row.batchLabel, row.drawStartDate, row.drawEndDate) }}</span><em v-if="row.won">{{ t('lottery.won') }}</em></span>
+                  <span class="lt-row-main"><strong>{{ describePhone(row) }}</strong><span v-if="!currentBatch">{{ batchName(row.batchLabel, row.drawStartDate, row.drawEndDate) }}</span><em v-if="row.won">{{ wonText(row) }}</em></span>
                   <el-icon :size="22"><ArrowRight /></el-icon>
                 </button>
               </template>
@@ -737,7 +750,7 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
 
     <nav class="lt-bar" :aria-label="t('lottery.pageTitle')">
       <button type="button" class="lt-bar-tab" :aria-current="tab === 'records' ? 'page' : undefined" @click="tab = 'records'"><el-icon :size="26"><Calendar /></el-icon>{{ t('lottery.tabRecords') }}</button>
-      <button type="button" class="lt-bar-add" :disabled="state !== 'ready'" @click="openEntry()"><el-icon :size="26"><Plus /></el-icon>{{ t('lottery.addRecord') }}</button>
+      <button type="button" class="lt-bar-add" :disabled="state !== 'ready'" @click="openEntry()"><el-icon :size="26"><Plus /></el-icon>{{ t(module === 'dabing' ? 'lottery.addRecord' : 'lottery.addBatch') }}</button>
       <button type="button" class="lt-bar-tab" :aria-current="tab === 'people' ? 'page' : undefined" @click="tab = 'people'"><el-icon :size="26"><User /></el-icon>{{ t('lottery.tabPeople') }}</button>
     </nav>
 
@@ -773,10 +786,16 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
           <div><dt>{{ t('lottery.phone') }}</dt><dd>{{ activeKyoto.phone || t('lottery.noPhone') }}</dd></div>
           <div><dt>{{ t('lottery.drawPeriod') }}</dt><dd>{{ batchName(activeKyoto.batchLabel, activeKyoto.drawStartDate, activeKyoto.drawEndDate) }}</dd></div>
           <div><dt>{{ t('lottery.publishDate') }}</dt><dd>{{ longDay(activeKyoto.publishDate, today) }}</dd></div>
-          <div v-if="activeKyoto.won"><dt>{{ t('lottery.result') }}</dt><dd>{{ t('lottery.won') }}</dd></div>
+          <div v-if="activeKyoto.won"><dt>{{ t('lottery.result') }}</dt><dd>{{ wonText(activeKyoto) }}</dd></div>
           <div><dt>{{ t('lottery.operator') }}</dt><dd>{{ activeKyoto.createdByName || t('lottery.importedRecord') }}</dd></div>
         </dl>
-        <button type="button" class="lt-btn is-wide is-big" :class="{ 'is-primary': !activeKyoto.won }" :disabled="busy" @click="setWon(activeKyoto, !activeKyoto.won)"><el-icon :size="22"><Trophy /></el-icon>{{ t(activeKyoto.won ? 'lottery.unmarkWon' : 'lottery.markWon') }}</button>
+        <template v-if="productsOf(activeKyoto).length">
+          <h3 class="lt-label">{{ t('lottery.tapWonProducts') }}</h3>
+          <div class="lt-chips">
+            <button v-for="name in productsOf(activeKyoto)" :key="name" type="button" class="lt-btn" :class="{ 'is-primary': activeKyoto.wonProducts.includes(name) }" :aria-pressed="activeKyoto.wonProducts.includes(name)" :disabled="busy" @click="setProductWon(activeKyoto, name, !activeKyoto.wonProducts.includes(name))">{{ name }}</button>
+          </div>
+        </template>
+        <button v-else type="button" class="lt-btn is-wide is-big" :class="{ 'is-primary': !activeKyoto.won }" :disabled="busy" @click="setWon(activeKyoto, !activeKyoto.won)"><el-icon :size="22"><Trophy /></el-icon>{{ t(activeKyoto.won ? 'lottery.unmarkWon' : 'lottery.markWon') }}</button>
         <button type="button" class="lt-btn is-danger is-wide is-big" :disabled="busy" @click="removeRecord"><el-icon :size="22"><Delete /></el-icon>{{ t('lottery.deleteRecord') }}</button>
       </div>
     </MobileSheet>
@@ -799,7 +818,7 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
             <strong>{{ describePhone(person) }}</strong>
             <p v-if="person.note">{{ person.note }}</p>
             <div>
-              <button type="button" class="lt-btn is-primary" @click="enterFor(person)">{{ t('lottery.addRecord') }}</button>
+              <button type="button" class="lt-btn is-primary" @click="enterFor(person)">{{ t(module === 'dabing' ? 'lottery.addRecord' : 'lottery.joinLast') }}</button>
               <button type="button" class="lt-btn" @click="openPersonForm(person)">{{ t('lottery.correct') }}</button>
             </div>
           </article>
@@ -826,23 +845,19 @@ const downloadKyoto = (format: DownloadFormat) => download(format, () => {
       <div class="lt lt-sheet lt-menu">
         <button type="button" @click="togglePhones"><el-icon :size="26"><component :is="showPhones ? Hide : View" /></el-icon>{{ t(showPhones ? 'lottery.hidePhones' : 'lottery.showPhones') }}</button>
         <button type="button" @click="refresh"><el-icon :size="26"><Refresh /></el-icon>{{ t('lottery.refresh') }}</button>
-        <template v-if="module === 'kyoto'">
-          <button type="button" @click="openBatchForm(null)"><el-icon :size="26"><Plus /></el-icon>{{ t('lottery.addBatch') }}</button>
-          <button v-if="currentBatch" type="button" @click="openBatchForm(currentBatch)"><el-icon :size="26"><Edit /></el-icon>{{ t('lottery.editBatch') }}</button>
-        </template>
         <button type="button" @click="switchLanguage"><el-icon :size="26"><Switch /></el-icon>{{ t('lottery.switchLanguage') }}</button>
         <button type="button" @click="signOut"><el-icon :size="26"><SwitchButton /></el-icon>{{ t('lottery.signOut') }}</button>
       </div>
     </MobileSheet>
 
     <LotteryEntrySheet
-      ref="entrySheet" :model-value="panels.isOpen('entry')" :module="module" :today="today" :stores="stores" :batches="batches"
-      :dabing-people="dabingPeople" :kyoto-people="kyotoPeople" :common-times="commonTimes"
+      ref="entrySheet" :model-value="panels.isOpen('entry')" :today="today" :stores="stores" :people="dabingPeople" :common-times="commonTimes"
       @close="panels.close('entry')" @saved="onEntrySaved" @add-person="openPersonForm({ name: $event })"
     />
+    <LotteryBatchForm ref="batchForm" :model-value="panels.isOpen('batch')" :today="today" :people="kyotoPeople" :last-batch="batches[0]" @add-person="openPersonForm({ name: $event })" @close="panels.close('batch')" @saved="onBatchSaved" />
+    <!-- after the forms it can be opened from, so that it lies on top of them -->
     <LotteryPersonForm ref="personForm" :model-value="panels.isOpen('form')" :module="module" :dabing-people="dabingPeople" @close="panels.close('form')" @saved="onPersonSaved" />
-    <LotteryResultSheet :model-value="panels.isOpen('results')" :batch-title="currentBatchName" :records="kyotoRecords" @close="panels.close('results')" @saved="onResultsSaved" />
-    <LotteryBatchForm ref="batchForm" :model-value="panels.isOpen('batch')" :today="today" @close="panels.close('batch')" @saved="onBatchSaved" />
+    <LotteryResultSheet :model-value="panels.isOpen('results')" :batch-title="currentBatchName" :products="currentBatch?.products ?? []" :records="kyotoRecords" @close="panels.close('results')" @saved="onResultsSaved" />
 
     <Teleport to="body">
       <div v-if="notice" class="lt lt-notice" role="status">

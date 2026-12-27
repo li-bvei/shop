@@ -1,3 +1,4 @@
+import json
 from datetime import date
 from io import StringIO
 from unittest.mock import patch
@@ -114,6 +115,45 @@ class LotteryPasscodeCommandTests(ApiTestCase):
         self.assertEqual(LotteryAccess.objects.count(), 0)
 
 
+class LotteryImportKyotoCommandTests(ApiTestCase):
+    def test_corrects_names_and_adds_draws_once(self):
+        old = KyotoPerson.objects.create(organization=self.org, name='DEMO 旧名', phone='090-5555-0001')
+        shared = KyotoPerson.objects.create(organization=self.org, name='DEMO 误登', phone='09055550002')
+        batch = KyotoDrawBatch.objects.create(
+            organization=self.org, draw_start_date=date(2026, 8, 14), draw_end_date=date(2026, 8, 16), publish_date=date(2026, 8, 27),
+        )
+        KyotoRecord.objects.create(organization=self.org, batch=batch, person=old, phone_snapshot=old.phone)
+        data = {
+            'people': [
+                {'name': 'DEMO 新名', 'phone': '09055550001'}, {'name': 'DEMO 本人', 'phone': '09055550002'}, {'name': 'DEMO 误登', 'phone': ''},
+            ],
+            'phone_removed': [{'name': 'DEMO 误登', 'phone': '09055550002'}],
+            'batches': [{
+                'start': '2026-08-14', 'end': '2026-08-16', 'publish': '2026-08-27', 'products': ['1号', '4号'],
+                'entries': [
+                    {'name': 'DEMO 新名', 'phone': '09055550001', 'won': ['1号', '4号']},
+                    {'name': 'DEMO 本人', 'phone': '09055550002', 'won': ['1号']},
+                    {'name': 'DEMO 本人', 'phone': '09055550002', 'won': ['1号']},
+                    {'name': 'DEMO 误登', 'phone': '', 'won': []},
+                ],
+            }],
+        }
+
+        def run(*args):
+            with patch('sys.stdin', StringIO(json.dumps(data))):
+                call_command('lottery_import_kyoto', *args, stdout=StringIO())
+
+        run('--dry-run')
+        self.assertEqual((KyotoPerson.objects.count(), KyotoRecord.objects.count()), (2, 1))
+        for _ in range(2):
+            run()
+            self.assertEqual((KyotoPerson.objects.count(), KyotoDrawBatch.objects.count(), KyotoRecord.objects.count()), (3, 1, 4))
+        old.refresh_from_db()
+        shared.refresh_from_db()
+        self.assertEqual((old.name, shared.name, shared.phone), ('DEMO 新名', 'DEMO 误登', ''))
+        self.assertEqual(old.records.get().won_products, ['1号', '4号'])
+
+
 class LotteryWorkflowTests(ApiTestCase):
     def setUp(self):
         super().setUp()
@@ -178,14 +218,58 @@ class LotteryWorkflowTests(ApiTestCase):
         url = '/api/lottery/kyoto-records/results/'
         winners = lambda: {row['id'] for row in self.client.get('/api/lottery/kyoto-records/').data if row['won']}
         self.assertEqual(winners(), set())
-        self.assertEqual(self.client.post(url, {'won': [a.id, b.id]}, format='json').status_code, 204)
+        send = lambda *results: self.client.post(url, {'results': list(results)}, format='json').status_code
+        self.assertEqual(send({'won': [a.id, b.id]}), 204)
         self.assertEqual(winners(), {a.id, b.id})
-        self.assertEqual(self.client.post(url, {'won': [c.id], 'not_won': [a.id]}, format='json').status_code, 204)
+        self.assertEqual(send({'won': [c.id], 'not_won': [a.id]}), 204)
         self.assertEqual(winners(), {b.id, c.id})
         # Nothing is saved when one of the entries is wrong.
-        for body in ({'won': [a.id, 999999]}, {'won': [a.id], 'not_won': [a.id]}, {'won': 'x'}):
-            self.assertEqual(self.client.post(url, body, format='json').status_code, 400, body)
+        for bad in ({'won': [a.id, 999999]}, {'won': [a.id], 'not_won': [a.id]}, {'won': 'x'}, {'won': [a.id], 'product': '1号'}):
+            self.assertEqual(send({'won': [a.id]}, bad), 400, bad)
         self.assertEqual(winners(), {b.id, c.id})
+
+    def kyoto_batch(self, **fields):
+        return self.client.post('/api/lottery/kyoto-batches/', {
+            'draw_start_date': '2026-12-04', 'draw_end_date': '2026-12-06', 'publish_date': '2026-12-24', **fields,
+        }, format='json')
+
+    def test_kyoto_batch_is_saved_with_its_products_and_people(self):
+        a, b, c = (KyotoPerson.objects.create(organization=self.org, name=f'DEMO {n}', phone=f'0905555000{n}') for n in range(3))
+        created = self.kyoto_batch(products=[' 1号', 'OP-18', '1号'], add_people=[a.id, b.id])
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data['products'], ['1号', 'OP-18'])
+        url = f"/api/lottery/kyoto-batches/{created.data['id']}/"
+        entered = lambda: {row['person'] for row in self.client.get(f"/api/lottery/kyoto-records/?batch={created.data['id']}").data}
+        self.assertEqual(entered(), {a.id, b.id})
+        row = self.client.get('/api/lottery/kyoto-records/').data[0]
+        self.assertEqual((row['phone'], row['created_by_name']), (KyotoPerson.objects.get(pk=row['person']).phone, 'DEMO 记录人'))
+
+        self.assertEqual(self.client.patch(url, {'add_people': [b.id, c.id], 'remove_people': [a.id]}, format='json').status_code, 200)
+        self.assertEqual(entered(), {b.id, c.id})
+        self.assertEqual(KyotoRecord.objects.count(), 2)
+
+        # An unknown person: neither the batch nor the others are saved.
+        self.assertEqual(self.kyoto_batch(add_people=[a.id, 999999]).status_code, 400)
+        self.assertEqual(KyotoDrawBatch.objects.count(), 1)
+
+    def test_kyoto_results_by_product(self):
+        a, b = (KyotoPerson.objects.create(organization=self.org, name=f'DEMO {n}') for n in range(2))
+        batch = self.kyoto_batch(products=['1号', '4号', '9号'], add_people=[a.id, b.id]).data
+        first, second = KyotoRecord.objects.order_by('person_id')
+        url = '/api/lottery/kyoto-records/results/'
+        send = lambda *results: self.client.post(url, {'results': list(results)}, format='json').status_code
+        won = lambda: [(row.won, row.won_products) for row in KyotoRecord.objects.order_by('person_id')]
+        self.assertEqual(send({'product': '9号', 'won': [first.id]}, {'product': '1号', 'won': [first.id, second.id]}), 204)
+        self.assertEqual(won(), [(True, ['1号', '9号']), (True, ['1号'])])
+        self.assertEqual(send({'product': '1号', 'not_won': [first.id, second.id]}), 204)
+        self.assertEqual(won(), [(True, ['9号']), (False, [])])
+
+        batch_url = f"/api/lottery/kyoto-batches/{batch['id']}/"
+        for body in ({'products': ['1号']}, {'remove_people': [a.id, b.id]}):
+            self.assertEqual(self.client.patch(batch_url, body, format='json').status_code, 400, body)
+        self.assertEqual(KyotoRecord.objects.count(), 2)
+        self.assertEqual(self.client.patch(batch_url, {'products': ['9号'], 'remove_people': [b.id]}, format='json').status_code, 200)
+        self.assertEqual(won(), [(True, ['9号'])])
 
     def test_dabing_records_filter_by_date_range_and_name_search(self):
         store = DabingStore.objects.create(organization=self.org, name='梅田', sort_order=1)
@@ -313,7 +397,13 @@ class LotteryOrganizationIsolationTests(TwoOrganizationApiTestCase):
                 organization=self.org_b, draw_start_date=date(2026, 8, 14), draw_end_date=date(2026, 8, 16), publish_date=date(2026, 8, 27),
             ),
         )
-        response = self.client.post('/api/lottery/kyoto-records/results/', {'won': [foreign_record.id]}, format='json')
+        response = self.client.post('/api/lottery/kyoto-records/results/', {'results': [{'won': [foreign_record.id]}]}, format='json')
         self.assertEqual(response.status_code, 400)
         foreign_record.refresh_from_db()
         self.assertFalse(foreign_record.won)
+
+        response = self.client.post('/api/lottery/kyoto-batches/', {
+            'draw_start_date': '2026-08-14', 'draw_end_date': '2026-08-16', 'publish_date': '2026-08-27', 'add_people': [foreign_record.person_id],
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(KyotoDrawBatch.objects.filter(organization=self.org_a).exists())

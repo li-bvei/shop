@@ -11,6 +11,21 @@ from organizations.models import Organization
 MIN_DIGITS = 8
 
 
+def lottery_organization(org_id):
+    if org_id:
+        organization = Organization.objects.filter(pk=org_id).first()
+        if organization is None:
+            raise CommandError(f'No organization with id {org_id}.')
+        return organization
+    ids = {*DabingRecord.objects.order_by().values_list('organization_id', flat=True).distinct(),
+           *KyotoRecord.objects.order_by().values_list('organization_id', flat=True).distinct()}
+    candidates = Organization.objects.filter(pk__in=ids) if ids else Organization.objects.all()
+    if len(candidates) != 1:
+        listed = ', '.join(f'{org.pk}={org.name_zh}' for org in candidates) or 'none'
+        raise CommandError(f'Add --org with the id of the organization holding the lottery data ({listed}).')
+    return candidates[0]
+
+
 class Command(BaseCommand):
     help = (
         'Set, change or remove the passcode one person uses to open /lottery. The passcode is typed in, '
@@ -26,7 +41,7 @@ class Command(BaseCommand):
         name = options['name'].strip()
         if not name:
             raise CommandError('The name must not be empty.')
-        organization = self._organization(options['org'])
+        organization = lottery_organization(options['org'])
         existing = LotteryAccess.objects.filter(organization=organization, name=name).first()
 
         if options['remove']:
@@ -41,20 +56,6 @@ class Command(BaseCommand):
             organization=organization, name=name, defaults={'passcode_hash': make_password(passcode)},
         )
         self.stdout.write(self.style.SUCCESS(f'{"Changed" if existing else "Created"}: {name}'))
-
-    def _organization(self, org_id):
-        if org_id:
-            organization = Organization.objects.filter(pk=org_id).first()
-            if organization is None:
-                raise CommandError(f'No organization with id {org_id}.')
-            return organization
-        ids = {*DabingRecord.objects.order_by().values_list('organization_id', flat=True).distinct(),
-               *KyotoRecord.objects.order_by().values_list('organization_id', flat=True).distinct()}
-        candidates = Organization.objects.filter(pk__in=ids) if ids else Organization.objects.all()
-        if len(candidates) != 1:
-            listed = ', '.join(f'{org.pk}={org.name_zh}' for org in candidates) or 'none'
-            raise CommandError(f'Add --org with the id of the organization holding the lottery data ({listed}).')
-        return candidates[0]
 
     def _ask(self, exclude):
         """Keeps asking until the passcode is usable; Ctrl+C gives up."""

@@ -1,7 +1,7 @@
 <script setup lang="ts" generic="T extends PersonLike">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ArrowDown, ArrowRight, ArrowUp, Check, Plus, Search } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowRight, ArrowUp, Check, Minus, Plus, Search } from '@element-plus/icons-vue'
 import { useLotteryPhones } from '@/composables/useLotteryPhones'
 import { groupPeople, searchGroups, splitPersonName, type PersonGroup, type PersonLike } from '@/utils/lotteryEntry'
 
@@ -18,8 +18,10 @@ const props = defineProps<{
   locked?: string[]
   /** Only these people: no button to add one. */
   fixed?: boolean
+  /** Tapping a name ticks all of its phones; a button beside it lists them. */
+  byName?: boolean
 }>()
-const emit = defineEmits<{ toggle: [id: string]; open: [group: PersonGroup<T>]; add: [name: string] }>()
+const emit = defineEmits<{ toggle: [id: string]; toggleAll: [ids: string[], on: boolean]; open: [group: PersonGroup<T>]; add: [name: string] }>()
 
 const { t } = useI18n()
 const { describePhone } = useLotteryPhones()
@@ -36,7 +38,7 @@ const groups = computed(() => groupPeople(props.people))
 const found = computed(() => searchGroups(groups.value, keyword.value))
 const visible = computed(() => found.value.slice(0, limit.value))
 const recent = computed(() => {
-  if (!picking.value || keyword.value.trim()) return []
+  if (!picking.value || props.byName || keyword.value.trim()) return []
   return props.people
     .filter((person) => person.lastUsed)
     .sort((a, b) => b.lastUsed!.localeCompare(a.lastUsed!))
@@ -44,13 +46,29 @@ const recent = computed(() => {
 })
 
 const isSelected = (id: string) => props.selected?.includes(id) ?? false
+// Ticking by name, the last digits are not enough: one person can hold several
+// numbers that end the same.
+const phoneOf = (person: T) => (props.byName && person.phone ? person.phone : describePhone(person))
 const isLocked = (id: string) => props.locked?.includes(id) ?? false
 // A search that leaves one name needs no extra tap to see its phones.
 const isExpanded = (group: PersonGroup<T>) => expanded.value === group.key || (!!keyword.value.trim() && found.value.length === 1)
 const selectedIn = (group: PersonGroup<T>) => group.entries.filter((person) => isSelected(person.id)).length
 
+const ticked = (group: PersonGroup<T>) => {
+  const count = selectedIn(group)
+  return count === 0 ? 'false' : count === group.entries.length ? 'true' : 'mixed'
+}
+/** Everything on, unless it already is; locked phones stay as they are. */
+function tapName(group: PersonGroup<T>) {
+  const open = group.entries.filter((person) => !isLocked(person.id)).map((person) => person.id)
+  emit('toggleAll', open, !open.every(isSelected))
+}
+function toggleExpanded(group: PersonGroup<T>) {
+  expanded.value = expanded.value === group.key ? null : group.key
+}
+
 function tapGroup(group: PersonGroup<T>) {
-  if (picking.value) expanded.value = expanded.value === group.key ? null : group.key
+  if (picking.value) toggleExpanded(group)
   else emit('open', group)
 }
 </script>
@@ -85,11 +103,18 @@ function tapGroup(group: PersonGroup<T>) {
               :aria-checked="isSelected(person.id)" :disabled="isLocked(person.id)" @click="emit('toggle', person.id)"
             >
               <span class="lt-tick"><el-icon v-if="isSelected(person.id)" :size="22"><Check /></el-icon></span>
-              <span class="lt-row-main"><strong>{{ group.name }}</strong><span>{{ describePhone(person) }}</span><em v-if="notes?.[person.id]">{{ notes[person.id] }}</em></span>
+              <span class="lt-row-main"><strong>{{ group.name }}</strong><span>{{ phoneOf(person) }}</span><em v-if="notes?.[person.id]">{{ notes[person.id] }}</em></span>
             </button>
           </template>
           <template v-else>
-            <button type="button" class="lt-row" :aria-expanded="picking ? isExpanded(group) : undefined" @click="tapGroup(group)">
+            <div v-if="byName" class="lt-row-pair">
+              <button type="button" class="lt-row" role="checkbox" :aria-checked="ticked(group)" :disabled="group.entries.every((person) => isLocked(person.id))" @click="tapName(group)">
+                <span class="lt-tick"><el-icon v-if="selectedIn(group)" :size="22"><component :is="ticked(group) === 'true' ? Check : Minus" /></el-icon></span>
+                <span class="lt-row-main"><strong>{{ group.name }}</strong><span>{{ t('lottery.pickedOf', { count: selectedIn(group), total: group.entries.length }) }}</span></span>
+              </button>
+              <button type="button" class="lt-text-btn" :aria-expanded="isExpanded(group)" @click="toggleExpanded(group)">{{ t('lottery.phones') }}<el-icon :size="20"><component :is="isExpanded(group) ? ArrowUp : ArrowDown" /></el-icon></button>
+            </div>
+            <button v-else type="button" class="lt-row" :aria-expanded="picking ? isExpanded(group) : undefined" @click="tapGroup(group)">
               <span class="lt-row-main">
                 <strong>{{ group.name }}</strong>
                 <span>{{ group.entries.length > 1 ? t('lottery.phoneTotal', { count: group.entries.length }) : describePhone(group.entries[0]!) }}</span>
@@ -103,7 +128,7 @@ function tapGroup(group: PersonGroup<T>) {
                 :aria-checked="isSelected(person.id)" :disabled="isLocked(person.id)" @click="emit('toggle', person.id)"
               >
                 <span class="lt-tick"><el-icon v-if="isSelected(person.id)" :size="22"><Check /></el-icon></span>
-                <span class="lt-row-main"><strong>{{ describePhone(person) }}</strong><em v-if="notes?.[person.id]">{{ notes[person.id] }}</em></span>
+                <span class="lt-row-main"><strong>{{ phoneOf(person) }}</strong><em v-if="notes?.[person.id]">{{ notes[person.id] }}</em></span>
               </button>
             </template>
           </template>

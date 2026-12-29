@@ -3,6 +3,7 @@ import { apiErrorText } from '@/api/http'
 import NumberInput from '@/components/NumberInput.vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox, type AutocompleteInstance } from 'element-plus'
 import {
   Edit, Delete, Close, MoreFilled, TrendCharts, Refresh, CircleCheckFilled, MagicStick, Download,
@@ -40,9 +41,11 @@ import { useTodayJst } from '@/composables/useTodayJst'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useIsMobile } from '@/composables/useIsMobile'
 import PurchasingMobileEntry from '@/components/mobile/PurchasingMobileEntry.vue'
+import { MONTH_PATTERN, queryText } from '@/utils/routeQuery'
 import { buildPurchasePayload, purchaseAmountPreview, validatePurchaseRow } from '@/utils/purchaseEntry'
 
 const { t, locale } = useI18n()
+const route = useRoute()
 const auth = useAuthStore()
 const branchStore = useBranchStore()
 
@@ -87,10 +90,12 @@ const amountPreview = computed(() => purchaseAmountPreview(row))
 
 // ---- Filters + server-side pagination ------------------------------------
 
+// 月度经营 opens this page on one supplier's purchases of one month
+// (`month=all` for a whole year's view); without that, the current month.
 const filters = reactive({
-  month: currentMonthJst() as string | null,
-  branchId: canSelectBranch.value ? '' : (auth.branchId ?? ''),
-  supplierId: '',
+  month: (route.query.month === 'all' ? null : queryText(route, 'month', MONTH_PATTERN) || currentMonthJst()) as string | null,
+  branchId: canSelectBranch.value ? queryText(route, 'branch') : (auth.branchId ?? ''),
+  supplierId: queryText(route, 'supplier', /^\d+$/),
   itemName: '',
   priceChange: '' as '' | 'up' | 'down',
   ordering: '-date',

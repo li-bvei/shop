@@ -1,9 +1,7 @@
 """
-Monthly business analysis — real aggregation plus a deterministic,
-rule-based "automatic analysis" pass. No external AI is used anywhere in
-this module; every finding is a fixed threshold check against real numbers,
-and every finding states the rule, the threshold, and the actual value so
-it's auditable rather than a black box.
+Monthly / yearly business analysis — the real aggregation. The "本月重点"
+findings are worked out from the same rows in `highlights.py`: deterministic
+rules, no external AI anywhere, every finding with the numbers behind it.
 
 Terminology guardrails (do not relax these without the user's explicit
 sign-off — see the project spec this module was built against):
@@ -18,28 +16,29 @@ sign-off — see the project spec this module was built against):
   - Anomaly findings use neutral wording ("建议确认" / "与通常数据差异较
     大") — never words implying wrongdoing.
 
-Thresholds are centralized as module constants below so they can be
-retuned without touching the aggregation logic itself.
+Every table is read once per request, as plain rows with only the columns
+used here — the page adds up thousands of reports and purchases for a year,
+and full model objects (with each report's cash count, or each edit's whole
+snapshot) cost several times the memory for nothing.
 """
+import unicodedata
 from collections import defaultdict
 from datetime import date as date_cls
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from django.db.models import Sum
+from django.db.models import Count, Sum
+from django.utils import timezone
 
+from branches.models import Branch
 from common.accounting import EXPENSE_CATEGORY_JA, EXPENSE_CATEGORY_ZH, TAX_RATE_0, TAX_RATE_8, TAX_RATE_10
 from dailyreports.models import DailyReport, DailyReportHistory
-from paymentmethods.models import PaymentMethodDef
-from purchasing.models import PurchaseRecord
+from paymentmethods.models import DEFAULT_METHOD_SPECS, PaymentMethodDef
+from purchasing.models import PurchaseRecord, Supplier
 
+from . import highlights
 from .models import MonthlyExpense
 
-# ---- Centralized, retunable thresholds -------------------------------------
-
-MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS = 5
-ANOMALY_DEVIATION_THRESHOLD_PCT = Decimal('40')  # flag a day this far from the monthly average
-HISTORY_HEAVY_EDIT_THRESHOLD = 3  # "modified several times" starting at this count
 WEEKDAY_NAMES_ZH = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 WEEKDAY_NAMES_JA = ['月曜', '火曜', '水曜', '木曜', '金曜', '土曜', '日曜']
 
@@ -188,21 +187,52 @@ def _wages_total(branch_ids, start_month, end_month):
     return _d(total)
 
 
-def _payment_breakdown_rows_and_fees(payment_breakdown):
-    """Builds paymentMethodBreakdown rows enriched with feeRate and estimatedFee,
-    plus total estimated cashless commission in whole yen."""
-    methods = {
-        str(m.id): m
-        for m in PaymentMethodDef.objects.filter(id__in=payment_breakdown.keys())
-    }
-    rows = []
+# The default methods' names, so a branch that typed "現金" as a custom name is
+# still the same method as another branch's built-in cash row.
+_DEFAULT_KEY_BY_CODE = {code: i18n_key for code, i18n_key, _, _ in DEFAULT_METHOD_SPECS}
+_DEFAULT_KEY_BY_NAME = {
+    '現金': 'paymentMethod.cash', '现金': 'paymentMethod.cash',
+    'クレジットカード': 'paymentMethod.creditCard', 'クレジット': 'paymentMethod.creditCard',
+    '信用卡': 'paymentMethod.creditCard',
+    'paypay': 'paymentMethod.paypay',
+    '電子マネー': 'paymentMethod.emoney', '电子货币': 'paymentMethod.emoney',
+    'ポイント': 'paymentMethod.points', '积分': 'paymentMethod.points',
+    'wechat pay': 'paymentMethod.wechat', 'wechatpay': 'paymentMethod.wechat', 'wechat': 'paymentMethod.wechat',
+    '微信': 'paymentMethod.wechat', '微信支付': 'paymentMethod.wechat',
+    '大阪プレミアム券': 'paymentMethod.osakaCoupon',
+    '掛金': 'paymentMethod.onCredit',
+    '昨日不足分': 'paymentMethod.previousShortage',
+}
+
+
+def _payment_method_identity(method):
+    """(key, i18n key, own name) — the same key in two branches means the same
+    way of paying. A branch's own name wins over the default it started from,
+    exactly as it does on screen."""
+    if method is None:
+        return 'deleted', 'monthlyAnalysis.deletedPaymentMethod', ''
+    own_name = method.custom_name.strip()
+    if own_name:
+        folded = unicodedata.normalize('NFKC', own_name).casefold()
+        i18n_key = _DEFAULT_KEY_BY_NAME.get(folded, '')
+        return i18n_key or f'custom:{folded}', i18n_key, '' if i18n_key else own_name
+    i18n_key = method.i18n_key or _DEFAULT_KEY_BY_CODE.get(method.code, '')
+    return i18n_key or f'custom:{method.code}', i18n_key, '' if i18n_key else method.code
+
+
+def _payment_methods(payment_breakdown):
+    """(rows per branch's method, the same merged across branches, total fee).
+
+    Method ids are per branch, so three branches' cash used to be three
+    slices of the chart; merged, it is one. The estimated fee stays the sum
+    of the per-branch fees, each rounded to whole yen, so both lists add up
+    to the same total. `feeRate` is None when the branches' rates differ."""
+    methods = {str(m.id): m for m in PaymentMethodDef.objects.filter(id__in=payment_breakdown.keys())}
+    rows, merged = [], {}
     total_fee = Decimal('0')
-    names = {}
     for mid, amount in payment_breakdown.items():
         method = methods.get(str(mid))
         fee_rate = _d(method.fee_rate) if (method and not method.protected) else Decimal('0')
-        if method:
-            names[str(mid)] = method.custom_name or method.code
         est_fee = (
             (amount * fee_rate / Decimal('100')).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
             if amount > 0 and fee_rate > 0
@@ -215,7 +245,106 @@ def _payment_breakdown_rows_and_fees(payment_breakdown):
             'feeRate': str(fee_rate),
             'estimatedFee': str(est_fee),
         })
-    return rows, total_fee, names
+        key, i18n_key, own_name = _payment_method_identity(method)
+        group = merged.setdefault(key, {
+            'key': key, 'i18nKey': i18n_key, 'customName': own_name,
+            'amount': Decimal('0'), 'estimatedFee': Decimal('0'), 'rates': set(),
+        })
+        group['amount'] += amount
+        group['estimatedFee'] += est_fee
+        if amount:
+            group['rates'].add(fee_rate)
+    groups = [
+        {
+            'key': g['key'], 'i18nKey': g['i18nKey'], 'customName': g['customName'],
+            'amount': str(g['amount']), 'estimatedFee': str(g['estimatedFee']),
+            'feeRate': str(next(iter(g['rates']))) if len(g['rates']) == 1 else None,
+        }
+        for g in sorted(merged.values(), key=lambda g: g['amount'], reverse=True) if g['amount']
+    ]
+    return rows, groups, total_fee
+
+
+# --- Reading, once per table --------------------------------------------------
+
+def _load_reports(branch_ids, start, end):
+    return list(
+        DailyReport.objects.filter(branch_id__in=branch_ids, date__gte=start, date__lte=end)
+        .order_by('date', 'branch_id')
+        .values_list(
+            'branch_id', 'date', 'total_revenue', 'total_customers', 'payment_amounts', 'expenses', 'note', named=True,
+        )
+    )
+
+
+def _load_days(branch_ids, start, end):
+    """The previous period: only what a comparison needs."""
+    return [
+        highlights.Day(branch_id, date, int(revenue), customers or 0)
+        for branch_id, date, revenue, customers in DailyReport.objects
+        .filter(branch_id__in=branch_ids, date__gte=start, date__lte=end)
+        .order_by('date').values_list('branch_id', 'date', 'total_revenue', 'total_customers')
+    ]
+
+
+def _purchases_between(branch_ids, start, end):
+    return PurchaseRecord.objects.filter(branch_id__in=branch_ids, date__gte=start, date__lte=end).order_by('date', 'id')
+
+
+_PURCHASE_ITEM_FIELDS = (
+    'branch_id', 'supplier_id', 'date', 'amount', 'tax_rate',
+    'item_name', 'item_name_normalized', 'unit_price', 'quantity', 'record_type',
+)
+
+
+def _purchase_items(rows):
+    return [
+        highlights.Purchase(
+            r.branch_id, r.supplier_id, r.date, int(r.amount), r.item_name, r.item_name_normalized,
+            int(r.unit_price), float(r.quantity), r.record_type == PurchaseRecord.RecordType.RETURN,
+        )
+        for r in rows
+    ]
+
+
+def _purchase_totals(rows):
+    """For a whole year: supplier and date are enough, without the items."""
+    return [highlights.Purchase(r.branch_id, r.supplier_id, r.date, int(r.amount)) for r in rows]
+
+
+def _edit_counts(branch_ids, start, end):
+    """{(branch, date): edits} — counted by the database; the snapshots
+    themselves are never loaded."""
+    return {
+        (branch_id, date): count
+        for branch_id, date, count in DailyReportHistory.objects
+        .filter(branch_id__in=branch_ids, date__gte=start, date__lte=end)
+        .order_by().values_list('branch_id', 'date').annotate(count=Count('id'))
+    }
+
+
+def _supplier_ranking(purchases):
+    totals = defaultdict(Decimal)
+    for p in purchases:
+        totals[p.supplier_id] += _d(p.amount)
+    names = dict(Supplier.objects.filter(id__in=totals.keys()).values_list('id', 'name'))
+    ranking = sorted(
+        ({'supplierId': sid, 'supplierName': names[sid], 'amount': str(amount)} for sid, amount in totals.items()),
+        key=lambda row: Decimal(row['amount']), reverse=True,
+    )
+    return ranking, names
+
+
+def _branch_targets(branches):
+    """(monthly target, purchasing ratio alert) for the branches in view. The
+    target only counts when every one of them has one — three branches'
+    revenue against one branch's target would always look like a success."""
+    targets = [b.monthly_revenue_target for b in branches]
+    alerts = [float(b.purchasing_ratio_alert_pct) for b in branches if b.purchasing_ratio_alert_pct]
+    return (
+        int(sum(targets)) if targets and all(targets) else None,
+        min(alerts) if alerts else None,
+    )
 
 
 def _weekday_averages(reports_by_date):
@@ -238,26 +367,26 @@ def build_monthly_analysis(
     prev_year, prev_month = previous_month(year, month)
     prev_start, prev_end = month_bounds(prev_year, prev_month)
 
-    reports_qs = DailyReport.objects.filter(branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end)
-    reports = list(reports_qs.order_by('date'))
-    prev_reports = list(
-        DailyReport.objects.filter(branch_id__in=branch_ids, date__gte=prev_start, date__lte=prev_end)
-    )
+    branches = list(Branch.objects.filter(id__in=branch_ids))
+    reports = _load_reports(branch_ids, month_start, month_end)
+    prev_days = _load_days(branch_ids, prev_start, prev_end)
 
     revenue = sum((_d(r.total_revenue) for r in reports), Decimal('0'))
     customers = sum((r.total_customers or 0) for r in reports)
-    prev_revenue = sum((_d(r.total_revenue) for r in prev_reports), Decimal('0'))
-    prev_customers = sum((r.total_customers or 0) for r in prev_reports)
+    prev_revenue = _d(sum(d.revenue for d in prev_days))
+    prev_customers = sum(d.customers for d in prev_days)
 
     avg_spend = round_avg(revenue, customers)
     prev_avg_spend = round_avg(prev_revenue, prev_customers)
 
-    purchases_qs = PurchaseRecord.objects.filter(branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end)
-    prev_purchases_qs = PurchaseRecord.objects.filter(
-        branch_id__in=branch_ids, date__gte=prev_start, date__lte=prev_end,
+    purchases = list(
+        _purchases_between(branch_ids, month_start, month_end).values_list(*_PURCHASE_ITEM_FIELDS, named=True),
     )
-    purchasing_total = sum((_d(p.amount) for p in purchases_qs), Decimal('0'))
-    prev_purchasing_total = sum((_d(p.amount) for p in prev_purchases_qs), Decimal('0'))
+    prev_purchases = _purchase_items(
+        _purchases_between(branch_ids, prev_start, prev_end).values_list(*_PURCHASE_ITEM_FIELDS, named=True),
+    )
+    purchasing_total = sum((_d(p.amount) for p in purchases), Decimal('0'))
+    prev_purchasing_total = _d(sum(p.amount for p in prev_purchases))
 
     expense_total = _expense_total(reports)
 
@@ -281,8 +410,27 @@ def build_monthly_analysis(
     lowest_day = min(reports_by_date.items(), key=lambda kv: kv[1]) if reports_by_date else None
 
     purchasing_by_date = defaultdict(Decimal)
-    for p in purchases_qs:
+    for p in purchases:
         purchasing_by_date[p.date] += _d(p.amount)
+
+    supplier_ranking, supplier_names = _supplier_ranking(purchases)
+    edit_counts = _edit_counts(branch_ids, month_start, month_end)
+    edits_by_date = defaultdict(int)
+    for (_, day), count in edit_counts.items():
+        edits_by_date[day] += count
+    monthly_target, ratio_alert_pct = _branch_targets(branches)
+    today = timezone.localdate()
+    period = highlights.Period(
+        unit='month', end=month_end, partial=month_start <= today <= month_end,
+        days=_as_days(reports), previous_days=prev_days,
+        purchases=_purchase_items(purchases), previous_purchases=prev_purchases,
+        branch_names=_branch_names(branches, locale), supplier_names=supplier_names,
+        monthly_target=monthly_target, ratio_alert_pct=ratio_alert_pct, edit_counts=edits_by_date,
+    )
+    comparison = highlights.compare(period)
+    gaps = highlights.days_against_usual(period.days, period.previous_days)
+    outlook = highlights.month_outlook(period, comparison)
+
     # One point per day (all branches added together), not one per report.
     daily_trend = [
         {
@@ -291,29 +439,15 @@ def build_monthly_analysis(
             'customers': customers_by_date[d],
             'avgSpend': str(round_avg(day_revenue, customers_by_date[d])),
             'purchasing': str(purchasing_by_date.get(d, Decimal('0'))),
+            # What this weekday usually brings; None without enough history.
+            'usual': str(round(gaps[d].usual)) if d in gaps and gaps[d].complete else None,
         }
         for d, day_revenue in reports_by_date.items()
     ]
 
-    payment_breakdown = _payment_method_breakdown(reports)
-    payment_rows, estimated_payment_fees, payment_method_names = _payment_breakdown_rows_and_fees(payment_breakdown)
-    purchases_list = list(purchases_qs.select_related('supplier'))
-
-    supplier_totals = defaultdict(Decimal)
-    supplier_names = {}
-    for p in purchases_list:
-        supplier_totals[p.supplier_id] += _d(p.amount)
-        supplier_names[p.supplier_id] = p.supplier.name
-    supplier_ranking = sorted(
-        (
-            {'supplierId': sid, 'supplierName': supplier_names[sid], 'amount': str(amount)}
-            for sid, amount in supplier_totals.items()
-        ),
-        key=lambda row: Decimal(row['amount']), reverse=True,
-    )
-
+    payment_rows, payment_groups, estimated_payment_fees = _payment_methods(_payment_method_breakdown(reports))
     expense_by_category = _expense_by_category(reports, fixed_expenses)
-    tax_breakdown = _tax_breakdown(reports, purchases_list, fixed_expenses)
+    tax_breakdown = _tax_breakdown(reports, purchases, fixed_expenses)
     estimated_profit_excl_wages = (
         revenue - purchasing_total - expense_total - fixed_expense_total - estimated_payment_fees
     )
@@ -330,12 +464,6 @@ def build_monthly_analysis(
         for wd in range(7)
     ]
 
-    history_counts = defaultdict(int)
-    history_counts_by_branch_date = defaultdict(int)
-    for h in DailyReportHistory.objects.filter(branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end):
-        history_counts[h.date] += 1
-        history_counts_by_branch_date[(h.branch_id, h.date)] += 1
-
     daily_detail = [
         {
             'date': r.date.isoformat(),
@@ -344,14 +472,14 @@ def build_monthly_analysis(
             'customers': r.total_customers,
             'avgSpend': str(round_avg(_d(r.total_revenue), r.total_customers)),
             # That branch's edits of that day, not every branch's combined.
-            'editCount': history_counts_by_branch_date.get((r.branch_id, r.date), 0),
+            'editCount': edit_counts.get((r.branch_id, r.date), 0),
         }
         for r in reports
     ]
 
     branch_comparison = None
     if is_admin_all_branches:
-        branch_comparison = _branch_comparison(branch_ids, month_start, month_end, prev_start, prev_end, locale)
+        branch_comparison = _branch_comparison(period)
 
     result = {
         'month': month_start.isoformat()[:7],
@@ -373,21 +501,32 @@ def build_monthly_analysis(
         'lowestRevenueDay': {'date': lowest_day[0].isoformat(), 'revenue': str(lowest_day[1])} if lowest_day else None,
         'dailyTrend': daily_trend,
         'paymentMethodBreakdown': payment_rows,
+        'paymentMethodGroups': payment_groups,
         'supplierRanking': supplier_ranking,
         'expenseByCategory': expense_by_category,
         'taxBreakdown': tax_breakdown if include_tax else [],
         'weekdayAverages': weekday_rows,
         'branchComparison': branch_comparison,
         'dailyDetail': daily_detail,
+        'comparison': comparison.as_dict(),
+        'outlook': outlook,
     }
     if include_wages_total:
         result['wagesTotal'] = str(wages_total)
         result['estimatedOperatingProfitInclWages'] = str(estimated_profit_incl_wages)
-    result['insights'] = build_insights(
-        result, reports_by_date, customers_by_date, branch_comparison, payment_breakdown, supplier_ranking,
-        history_counts, revenue, purchasing_total, payment_method_names,
-    )
+    result['insights'] = highlights.month_highlights(period, comparison, gaps, outlook)
     return result
+
+
+def _as_days(reports):
+    return [
+        highlights.Day(r.branch_id, r.date, int(r.total_revenue), r.total_customers or 0, r.note or '')
+        for r in reports
+    ]
+
+
+def _branch_names(branches, locale):
+    return {b.id: b.name_ja if locale == 'ja' else b.name_zh for b in branches}
 
 
 def _totals_by_date(reports):
@@ -436,26 +575,27 @@ def build_yearly_analysis(
     prev_start = date_cls(year - 1, 1, 1)
     prev_end = date_cls(year - 1, 12, 31)
 
-    reports_qs = DailyReport.objects.filter(branch_id__in=branch_ids, date__gte=year_start, date__lte=year_end)
-    reports = list(reports_qs.order_by('date'))
-    prev_reports = list(
-        DailyReport.objects.filter(branch_id__in=branch_ids, date__gte=prev_start, date__lte=prev_end),
-    )
+    branches = list(Branch.objects.filter(id__in=branch_ids))
+    reports = _load_reports(branch_ids, year_start, year_end)
+    prev_days = _load_days(branch_ids, prev_start, prev_end)
 
     revenue = sum((_d(r.total_revenue) for r in reports), Decimal('0'))
     customers = sum((r.total_customers or 0) for r in reports)
-    prev_revenue = sum((_d(r.total_revenue) for r in prev_reports), Decimal('0'))
-    prev_customers = sum((r.total_customers or 0) for r in prev_reports)
+    prev_revenue = _d(sum(d.revenue for d in prev_days))
+    prev_customers = sum(d.customers for d in prev_days)
 
     avg_spend = round_avg(revenue, customers)
     prev_avg_spend = round_avg(prev_revenue, prev_customers)
 
-    purchases_qs = PurchaseRecord.objects.filter(branch_id__in=branch_ids, date__gte=year_start, date__lte=year_end)
-    prev_purchases_qs = PurchaseRecord.objects.filter(
-        branch_id__in=branch_ids, date__gte=prev_start, date__lte=prev_end,
+    total_fields = ('branch_id', 'supplier_id', 'date', 'amount', 'tax_rate')
+    purchases = list(
+        _purchases_between(branch_ids, year_start, year_end).values_list(*total_fields, named=True),
     )
-    purchasing_total = sum((_d(p.amount) for p in purchases_qs), Decimal('0'))
-    prev_purchasing_total = sum((_d(p.amount) for p in prev_purchases_qs), Decimal('0'))
+    prev_purchases = _purchase_totals(
+        _purchases_between(branch_ids, prev_start, prev_end).values_list(*total_fields, named=True),
+    )
+    purchasing_total = sum((_d(p.amount) for p in purchases), Decimal('0'))
+    prev_purchasing_total = _d(sum(p.amount for p in prev_purchases))
 
     expense_total = _expense_total(reports)
     fixed_expenses = list(
@@ -482,12 +622,22 @@ def build_yearly_analysis(
     for r in reports:
         revenue_by_month[r.date.month] += _d(r.total_revenue)
         customers_by_month[r.date.month] += r.total_customers or 0
-    for p in purchases_qs:
+    for p in purchases:
         purchasing_by_month[p.date.month] += _d(p.amount)
 
-    history_counts_by_month = defaultdict(int)
-    for h in DailyReportHistory.objects.filter(branch_id__in=branch_ids, date__gte=year_start, date__lte=year_end):
-        history_counts_by_month[h.date.month] += 1
+    edits_by_month = defaultdict(int)
+    for (_, day), count in _edit_counts(branch_ids, year_start, year_end).items():
+        edits_by_month[day.month] += count
+
+    supplier_ranking, supplier_names = _supplier_ranking(purchases)
+    period = highlights.Period(
+        unit='year', end=year_end, partial=year == timezone.localdate().year,
+        days=_as_days(reports), previous_days=prev_days,
+        purchases=_purchase_totals(purchases), previous_purchases=prev_purchases,
+        branch_names=_branch_names(branches, locale), supplier_names=supplier_names,
+        ratio_alert_pct=_branch_targets(branches)[1],
+    )
+    comparison = highlights.compare(period)
 
     monthly_trend = [
         {
@@ -500,25 +650,9 @@ def build_yearly_analysis(
         for m in range(1, 13)
     ]
 
-    payment_breakdown = _payment_method_breakdown(reports)
-    payment_rows, estimated_payment_fees, payment_method_names = _payment_breakdown_rows_and_fees(payment_breakdown)
-    purchases_list = list(purchases_qs.select_related('supplier'))
-
-    supplier_totals = defaultdict(Decimal)
-    supplier_names = {}
-    for p in purchases_list:
-        supplier_totals[p.supplier_id] += _d(p.amount)
-        supplier_names[p.supplier_id] = p.supplier.name
-    supplier_ranking = sorted(
-        (
-            {'supplierId': sid, 'supplierName': supplier_names[sid], 'amount': str(amount)}
-            for sid, amount in supplier_totals.items()
-        ),
-        key=lambda row: Decimal(row['amount']), reverse=True,
-    )
-
+    payment_rows, payment_groups, estimated_payment_fees = _payment_methods(_payment_method_breakdown(reports))
     expense_by_category = _expense_by_category(reports, fixed_expenses)
-    tax_breakdown = _tax_breakdown(reports, purchases_list, fixed_expenses)
+    tax_breakdown = _tax_breakdown(reports, purchases, fixed_expenses)
     estimated_profit_excl_wages = (
         revenue - purchasing_total - expense_total - fixed_expense_total - estimated_payment_fees
     )
@@ -530,14 +664,14 @@ def build_yearly_analysis(
             'revenue': str(revenue_by_month[m]),
             'customers': customers_by_month[m],
             'avgSpend': str(round_avg(revenue_by_month[m], customers_by_month[m])),
-            'editCount': history_counts_by_month[m],
+            'editCount': edits_by_month[m],
         }
         for m in range(1, 13)
     ]
 
     branch_comparison = None
     if is_admin_all_branches:
-        branch_comparison = _branch_comparison(branch_ids, year_start, year_end, prev_start, prev_end, locale)
+        branch_comparison = _branch_comparison(period)
 
     result = {
         'year': str(year),
@@ -559,260 +693,33 @@ def build_yearly_analysis(
         'lowestRevenueDay': {'date': lowest_day[0].isoformat(), 'revenue': str(lowest_day[1])} if lowest_day else None,
         'monthlyTrend': monthly_trend,
         'paymentMethodBreakdown': payment_rows,
+        'paymentMethodGroups': payment_groups,
         'supplierRanking': supplier_ranking,
         'expenseByCategory': expense_by_category,
         'taxBreakdown': tax_breakdown if include_tax else [],
         'branchComparison': branch_comparison,
         'monthlyDetail': monthly_detail,
+        'comparison': comparison.as_dict(),
     }
     if include_wages_total:
         result['wagesTotal'] = str(wages_total)
         result['estimatedOperatingProfitInclWages'] = str(estimated_profit_incl_wages)
-    result['insights'] = build_yearly_insights(
-        result, branch_comparison, payment_breakdown, supplier_ranking, revenue, purchasing_total,
-        payment_method_names,
-    )
+    result['insights'] = highlights.year_highlights(period, comparison)
     return result
 
 
-def _branch_comparison(branch_ids, month_start, month_end, prev_start, prev_end, locale='zh'):
-    from branches.models import Branch
-
-    cur_by_branch = {
-        row['branch_id']: _d(row['total'])
-        for row in DailyReport.objects.filter(
-            branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end,
-        ).values('branch_id').annotate(total=Sum('total_revenue'))
-    }
-    prev_by_branch = {
-        row['branch_id']: _d(row['total'])
-        for row in DailyReport.objects.filter(
-            branch_id__in=branch_ids, date__gte=prev_start, date__lte=prev_end,
-        ).values('branch_id').annotate(total=Sum('total_revenue'))
-    }
-    rows = []
-    for branch in Branch.objects.filter(id__in=branch_ids):
-        cur = cur_by_branch.get(branch.id, Decimal('0'))
-        prev = prev_by_branch.get(branch.id, Decimal('0'))
-        rows.append({
-            'branchId': branch.id,
-            'branchName': branch.name_ja if locale == 'ja' else branch.name_zh,
-            'revenue': str(cur), 'previousRevenue': str(prev),
-            'deltaPct': _pct_delta(cur, prev),
-        })
-    return rows
-
-
-def build_insights(summary, reports_by_date, customers_by_date, branch_comparison,
-                    payment_breakdown, supplier_ranking, history_counts, revenue, purchasing_total,
-                    payment_method_names=None):
-    """Deterministic, rule-based findings only — no external AI. Each
-    finding carries the rule name, the threshold used, and the actual
-    value, so every claim is independently checkable. `params` holds the
-    pieces of the sentence so the frontend can word it in the viewer's
-    current language (`monthlyAnalysis.insightRules*`); `message` is the
-    Chinese wording, kept for older clients."""
-    insights = []
-
-    if summary['revenueDeltaPct'] is not None:
-        insights.append({
-            'rule': 'revenue_mom_change', 'severity': 'info',
-            'message': f"本月营业额较上月{'增长' if summary['revenueDeltaPct'] >= 0 else '下降'}{abs(summary['revenueDeltaPct'])}%",
-            'threshold': None, 'value': summary['revenueDeltaPct'],
-            'params': {'variant': 'up' if summary['revenueDeltaPct'] >= 0 else 'down',
-                       'pct': abs(summary['revenueDeltaPct'])},
-        })
-        if summary['customersDeltaPct'] is not None and summary['avgSpendDeltaPct'] is not None:
-            closer_to_customers = abs(summary['customersDeltaPct'] - summary['revenueDeltaPct']) <= \
-                abs(summary['avgSpendDeltaPct'] - summary['revenueDeltaPct'])
-            insights.append({
-                'rule': 'revenue_change_driver', 'severity': 'info',
-                'message': f"营业额变化更接近{'客数' if closer_to_customers else '客单价'}的变化幅度",
-                'threshold': None, 'value': None,
-                'params': {'variant': 'customers' if closer_to_customers else 'avgSpend'},
-            })
-
-    if len(reports_by_date) < MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS:
-        insights.append({
-            'rule': 'insufficient_sample', 'severity': 'info',
-            'message': f'本月有日报天数不足{MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS}天，数据不足，暂不判断趋势类异常',
-            'threshold': MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS, 'value': len(reports_by_date),
-            'params': {'days': MIN_SAMPLE_SIZE_FOR_TREND_ANALYSIS},
-        })
-    else:
-        values = list(reports_by_date.values())
-        mean = sum(values, Decimal('0')) / len(values)
-        if mean > 0:
-            for d, v in reports_by_date.items():
-                deviation_pct = abs(v - mean) / mean * 100
-                if deviation_pct >= ANOMALY_DEVIATION_THRESHOLD_PCT:
-                    insights.append({
-                        'rule': 'revenue_deviation_from_monthly_average', 'severity': 'notice',
-                        'message': f"{d.isoformat()} 营业额与本月日均相比差异较大，建议确认",
-                        'threshold': float(ANOMALY_DEVIATION_THRESHOLD_PCT), 'value': round(float(deviation_pct), 1),
-                        'params': {'date': d.isoformat()},
-                    })
-
-    if summary['highestRevenueDay']:
-        insights.append({
-            'rule': 'highest_revenue_day', 'severity': 'info',
-            'message': f"本月营业额最高日为 {summary['highestRevenueDay']['date']}（¥{summary['highestRevenueDay']['revenue']}）",
-            'threshold': None, 'value': None,
-            'params': {'date': summary['highestRevenueDay']['date'], 'amount': summary['highestRevenueDay']['revenue']},
-        })
-    if summary['lowestRevenueDay']:
-        insights.append({
-            'rule': 'lowest_revenue_day', 'severity': 'info',
-            'message': f"本月营业额最低日为 {summary['lowestRevenueDay']['date']}（¥{summary['lowestRevenueDay']['revenue']}）",
-            'threshold': None, 'value': None,
-            'params': {'date': summary['lowestRevenueDay']['date'], 'amount': summary['lowestRevenueDay']['revenue']},
-        })
-
-    weekday_rows = [r for r in summary['weekdayAverages'] if r['averageRevenue'] is not None]
-    if weekday_rows:
-        best = max(weekday_rows, key=lambda r: Decimal(r['averageRevenue']))
-        worst = min(weekday_rows, key=lambda r: Decimal(r['averageRevenue']))
-        insights.append({
-            'rule': 'best_worst_weekday', 'severity': 'info',
-            'message': f"平均营业额最高的星期为{best['nameZh']}，最低为{worst['nameZh']}",
-            'threshold': None, 'value': None,
-            'params': {'bestWeekday': best['weekday'], 'worstWeekday': worst['weekday']},
-        })
-
-    if revenue > 0:
-        purchasing_ratio = round(float(purchasing_total / revenue * 100), 1)
-        insights.append({
-            'rule': 'purchasing_to_revenue_ratio', 'severity': 'info',
-            'message': f'本月进货额占营业额约{purchasing_ratio}%',
-            'threshold': None, 'value': purchasing_ratio,
-            'params': {'pct': purchasing_ratio},
-        })
-
-    if branch_comparison:
-        with_revenue = [r for r in branch_comparison if Decimal(r['revenue']) > 0]
-        if with_revenue:
-            top = max(with_revenue, key=lambda r: Decimal(r['revenue']))
-            insights.append({
-                'rule': 'top_branch_by_revenue', 'severity': 'info',
-                'message': f"本月营业额最高的分店为 {top['branchName']}",
-                'threshold': None, 'value': None,
-                'params': {'branchId': top['branchId'], 'branchName': top['branchName']},
-            })
-        with_delta = [r for r in branch_comparison if r['deltaPct'] is not None]
-        if with_delta:
-            biggest_change = max(with_delta, key=lambda r: abs(r['deltaPct']))
-            insights.append({
-                'rule': 'branch_with_largest_change', 'severity': 'info',
-                'message': f"环比变化最大的分店为 {biggest_change['branchName']}（{biggest_change['deltaPct']}%）",
-                'threshold': None, 'value': biggest_change['deltaPct'],
-                'params': {'branchId': biggest_change['branchId'], 'branchName': biggest_change['branchName'],
-                           'pct': biggest_change['deltaPct']},
-            })
-
-    if payment_breakdown:
-        top_method = max(payment_breakdown.items(), key=lambda kv: kv[1])
-        method_name = (payment_method_names or {}).get(top_method[0], str(top_method[0]))
-        insights.append({
-            'rule': 'top_payment_method', 'severity': 'info',
-            'message': f"占比最高的支付方式为 {method_name}",
-            'threshold': None, 'value': None,
-            'params': {'paymentMethodId': str(top_method[0]), 'paymentMethodName': method_name},
-        })
-
-    if supplier_ranking:
-        insights.append({
-            'rule': 'top_supplier_by_purchasing', 'severity': 'info',
-            'message': f"本月进货额最高的供应商为 {supplier_ranking[0]['supplierName']}",
-            'threshold': None, 'value': None,
-            'params': {'supplierName': supplier_ranking[0]['supplierName']},
-        })
-
-    heavy_edits = [(d, c) for d, c in history_counts.items() if c >= HISTORY_HEAVY_EDIT_THRESHOLD]
-    for d, c in sorted(heavy_edits):
-        insights.append({
-            'rule': 'daily_report_heavily_edited', 'severity': 'notice',
-            'message': f"{d.isoformat()} 的日报当日修改了 {c} 次，建议确认",
-            'threshold': HISTORY_HEAVY_EDIT_THRESHOLD, 'value': c,
-            'params': {'date': d.isoformat(), 'count': c},
-        })
-
-    return insights
-
-
-def build_yearly_insights(summary, branch_comparison, payment_breakdown, supplier_ranking,
-                           revenue, purchasing_total, payment_method_names=None):
-    """A smaller rule set than build_insights — day-level anomaly detection
-    and "heavily edited day" don't carry meaning at yearly granularity, so
-    those are dropped rather than forced onto a mismatched period."""
-    insights = []
-
-    if summary['revenueDeltaPct'] is not None:
-        insights.append({
-            'rule': 'revenue_yoy_change', 'severity': 'info',
-            'message': f"本年营业额较去年同期{'增长' if summary['revenueDeltaPct'] >= 0 else '下降'}{abs(summary['revenueDeltaPct'])}%",
-            'threshold': None, 'value': summary['revenueDeltaPct'],
-            'params': {'variant': 'up' if summary['revenueDeltaPct'] >= 0 else 'down',
-                       'pct': abs(summary['revenueDeltaPct'])},
-        })
-
-    months_with_revenue = [m for m in summary['monthlyTrend'] if Decimal(m['revenue']) > 0]
-    if months_with_revenue:
-        best = max(months_with_revenue, key=lambda m: Decimal(m['revenue']))
-        worst = min(months_with_revenue, key=lambda m: Decimal(m['revenue']))
-        insights.append({
-            'rule': 'best_worst_month', 'severity': 'info',
-            'message': f"本年营业额最高月为 {best['month']}（¥{best['revenue']}），最低月为 {worst['month']}（¥{worst['revenue']}）",
-            'threshold': None, 'value': None,
-            'params': {'best': best['month'], 'bestAmount': best['revenue'],
-                       'worst': worst['month'], 'worstAmount': worst['revenue']},
-        })
-
-    if revenue > 0:
-        purchasing_ratio = round(float(purchasing_total / revenue * 100), 1)
-        insights.append({
-            'rule': 'purchasing_to_revenue_ratio', 'severity': 'info',
-            'message': f'本年进货额占营业额约{purchasing_ratio}%',
-            'threshold': None, 'value': purchasing_ratio,
-            'params': {'pct': purchasing_ratio},
-        })
-
-    if branch_comparison:
-        with_revenue = [r for r in branch_comparison if Decimal(r['revenue']) > 0]
-        if with_revenue:
-            top = max(with_revenue, key=lambda r: Decimal(r['revenue']))
-            insights.append({
-                'rule': 'top_branch_by_revenue', 'severity': 'info',
-                'message': f"本年营业额最高的分店为 {top['branchName']}",
-                'threshold': None, 'value': None,
-                'params': {'branchId': top['branchId'], 'branchName': top['branchName']},
-            })
-        with_delta = [r for r in branch_comparison if r['deltaPct'] is not None]
-        if with_delta:
-            biggest_change = max(with_delta, key=lambda r: abs(r['deltaPct']))
-            insights.append({
-                'rule': 'branch_with_largest_change', 'severity': 'info',
-                'message': f"同比变化最大的分店为 {biggest_change['branchName']}（{biggest_change['deltaPct']}%）",
-                'threshold': None, 'value': biggest_change['deltaPct'],
-                'params': {'branchId': biggest_change['branchId'], 'branchName': biggest_change['branchName'],
-                           'pct': biggest_change['deltaPct']},
-            })
-
-    if payment_breakdown:
-        top_method = max(payment_breakdown.items(), key=lambda kv: kv[1])
-        method_name = (payment_method_names or {}).get(top_method[0], str(top_method[0]))
-        insights.append({
-            'rule': 'top_payment_method', 'severity': 'info',
-            'message': f"占比最高的支付方式为 {method_name}",
-            'threshold': None, 'value': None,
-            'params': {'paymentMethodId': str(top_method[0]), 'paymentMethodName': method_name},
-        })
-
-    if supplier_ranking:
-        insights.append({
-            'rule': 'top_supplier_by_purchasing', 'severity': 'info',
-            'message': f"本年进货额最高的供应商为 {supplier_ranking[0]['supplierName']}",
-            'threshold': None, 'value': None,
-            'params': {'supplierName': supplier_ranking[0]['supplierName']},
-        })
-
-    return insights
+def _branch_comparison(period):
+    """Each branch against its own *whole* previous period."""
+    current, previous = defaultdict(int), defaultdict(int)
+    for totals, days in ((current, period.days), (previous, period.previous_days)):
+        for d in days:
+            totals[d.branch_id] += d.revenue
+    return [
+        {
+            'branchId': branch_id,
+            'branchName': name,
+            'revenue': str(current[branch_id]), 'previousRevenue': str(previous[branch_id]),
+            'deltaPct': _pct_delta(current[branch_id], previous[branch_id]),
+        }
+        for branch_id, name in period.branch_names.items()
+    ]

@@ -1,7 +1,9 @@
 import { http } from './http'
-import type {
-  PaymentMethodAmount, SupplierRankingRow, BranchComparisonRow, Insight,
-  ExpenseCategoryRow, TaxBreakdownRow,
+import {
+  fromPaymentMethodGroupDto,
+  type PaymentMethodGroup, type PaymentMethodGroupDto, type PeriodComparison,
+  type SupplierRankingRow, type BranchComparisonRow, type Insight,
+  type ExpenseCategoryRow, type TaxBreakdownRow,
 } from './monthlyAnalysis'
 
 export interface MonthlyTrendPoint {
@@ -51,7 +53,8 @@ export interface YearlyAnalysis {
   highestRevenueDay: { date: string; revenue: number } | null
   lowestRevenueDay: { date: string; revenue: number } | null
   monthlyTrend: MonthlyTrendPoint[]
-  paymentMethodBreakdown: PaymentMethodAmount[]
+  paymentMethodGroups: PaymentMethodGroup[]
+  comparison: PeriodComparison
   supplierRanking: SupplierRankingRow[]
   expenseByCategory: ExpenseCategoryRow[]
   taxBreakdown: TaxBreakdownRow[]
@@ -66,7 +69,7 @@ interface YearlyAnalysisDto extends Omit<
   'expenses' | 'fixedExpenses' | 'previousFixedExpenses' | 'fixedExpensesDeltaPct' | 'wagesTotal' | 'estimatedPaymentFees' |
   'estimatedOperatingProfitExclWages' | 'estimatedOperatingProfitInclWages' |
   'tentativeOperatingGap' | 'dailyAverageRevenue' | 'highestRevenueDay' |
-  'lowestRevenueDay' | 'monthlyTrend' | 'paymentMethodBreakdown' | 'supplierRanking' |
+  'lowestRevenueDay' | 'monthlyTrend' | 'paymentMethodGroups' | 'supplierRanking' |
   'expenseByCategory' | 'taxBreakdown' | 'branchComparison' | 'monthlyDetail'
 > {
   revenue: string
@@ -88,7 +91,7 @@ interface YearlyAnalysisDto extends Omit<
   highestRevenueDay: { date: string; revenue: string } | null
   lowestRevenueDay: { date: string; revenue: string } | null
   monthlyTrend: { month: string; revenue: string; customers: number; avgSpend: string; purchasing: string }[]
-  paymentMethodBreakdown: { paymentMethodId: string; amount: string; feeRate?: string; estimatedFee?: string }[]
+  paymentMethodGroups: PaymentMethodGroupDto[]
   supplierRanking: { supplierId: string; supplierName: string; amount: string }[]
   expenseByCategory?: { category: string; nameJa: string; nameZh: string; dailyAmount: string; fixedAmount: string; totalAmount: string }[]
   taxBreakdown?: { taxRate: string; purchasing: string; expenses: string; fixedExpenses: string; total: string }[]
@@ -127,12 +130,7 @@ function fromDto(dto: YearlyAnalysisDto): YearlyAnalysis {
       month: p.month, revenue: Number(p.revenue), customers: p.customers,
       avgSpend: Number(p.avgSpend), purchasing: Number(p.purchasing),
     })),
-    paymentMethodBreakdown: dto.paymentMethodBreakdown.map((p) => ({
-      paymentMethodId: p.paymentMethodId,
-      amount: Number(p.amount),
-      feeRate: Number(p.feeRate ?? 0),
-      estimatedFee: Number(p.estimatedFee ?? 0),
-    })),
+    paymentMethodGroups: dto.paymentMethodGroups.map(fromPaymentMethodGroupDto),
     supplierRanking: dto.supplierRanking.map((s) => ({
       supplierId: s.supplierId, supplierName: s.supplierName, amount: Number(s.amount),
     })),

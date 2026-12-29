@@ -2,6 +2,7 @@
 import { apiErrorText } from '@/api/http'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { Plus, Edit, Delete, EditPen, Download, Refresh, Upload } from '@element-plus/icons-vue'
 import { downloadZenginkyoCsv } from '@/api/v2'
@@ -21,6 +22,7 @@ import { useAuthStore } from '@/stores/auth'
 import { formatCurrency, currentMonthJst, todayJst, branchDisplayName } from '@/utils/format'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { parseNumericText, sanitizeNumericText } from '@/utils/numericInput'
+import { MONTH_PATTERN, queryText } from '@/utils/routeQuery'
 import { fetchOrganization, type OrganizationInfo } from '@/api/accounts'
 import {
   ECO_THEME_A,
@@ -34,6 +36,7 @@ import {
 } from '@/utils/pdfExport'
 
 const { t, locale } = useI18n()
+const route = useRoute()
 const branchStore = useBranchStore()
 const auth = useAuthStore()
 const canSelectBranch = computed(() => auth.role === 'admin' || auth.role === 'accountant')
@@ -77,8 +80,8 @@ const rules: FormRules = {
 const currentMonth = currentMonthJst()
 // Defaults to the current month; picking a different one re-fetches that
 // month's purchases and switches the payable column to show its total.
-const selectedMonth = ref(currentMonth)
-const selectedBranchId = ref(auth.branchId ?? '')
+const selectedMonth = ref(queryText(route, 'month', MONTH_PATTERN) || currentMonth)
+const selectedBranchId = ref(canSelectBranch.value ? queryText(route, 'branch') : (auth.branchId ?? ''))
 
 function payableFor(supplier: Supplier) {
   return supplier.payableOverride ?? supplier.monthlyPayable

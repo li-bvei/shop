@@ -6,13 +6,65 @@ export interface DailyTrendPoint {
   customers: number
   avgSpend: number
   purchasing: number
+  /** What the same weekday usually brings; null without enough history. */
+  usual: number | null
 }
 
-export interface PaymentMethodAmount {
-  paymentMethodId: string
+/** One way of paying, merged across branches (each branch has its own list
+ * of methods, so three branches' cash arrive here as one row). */
+export interface PaymentMethodGroup {
+  key: string
+  i18nKey: string
+  customName: string
   amount: number
-  feeRate: number
+  /** null when the branches' rates differ. */
+  feeRate: number | null
   estimatedFee: number
+}
+
+export interface PaymentMethodGroupDto extends Omit<PaymentMethodGroup, 'amount' | 'feeRate' | 'estimatedFee'> {
+  amount: string
+  feeRate: string | null
+  estimatedFee: string
+}
+
+export function fromPaymentMethodGroupDto(dto: PaymentMethodGroupDto): PaymentMethodGroup {
+  return {
+    ...dto,
+    amount: Number(dto.amount),
+    feeRate: dto.feeRate === null ? null : Number(dto.feeRate),
+    estimatedFee: Number(dto.estimatedFee),
+  }
+}
+
+/** The period against the previous one, over the part both have reports for
+ * — the same days for a month still running (see highlights.compare). */
+export interface PeriodComparison {
+  partial: boolean
+  through: string | null
+  /** Month: branches without (enough) reports last month, left out here. */
+  leftOutBranchIds: string[]
+  /** Year: the only months both years have; null when that is all of them. */
+  months: number[] | null
+  revenueDeltaPct: number | null
+  customersDeltaPct: number | null
+  avgSpendDeltaPct: number | null
+  purchasingDeltaPct: number | null
+  previousPurchasingRatioPct: number | null
+}
+
+/** Only for a month still running. */
+export interface MonthOutlook {
+  forecast: number | null
+  remainingDays: number
+  target: number | null
+  actualPct: number | null
+  forecastPct: number | null
+}
+
+export interface MonthOutlookDto extends Omit<MonthOutlook, 'forecast' | 'target'> {
+  forecast: string | null
+  target: string | null
 }
 
 export interface ExpenseCategoryRow {
@@ -61,19 +113,34 @@ export interface DailyDetailRow {
   editCount: number
 }
 
-export type InsightSeverity = 'info' | 'notice'
+export interface InsightBranch {
+  branchId: string
+  branchName: string
+  pct: number
+}
+
+export interface InsightLink {
+  type: 'daily-report' | 'suppliers' | 'purchasing' | 'month'
+  date?: string
+  branchId?: string
+  supplierId?: number
+  month?: string
+}
 
 export interface Insight {
   rule: string
-  severity: InsightSeverity
+  /** 'key' is shown up front, 'more' is folded; already in ranked order. */
+  level: 'key' | 'more'
+  tone: 'bad' | 'warn' | 'good' | 'info'
   /** Chinese wording from the server — shown only when the rule has no
-   * translation here (see MonthlyAnalysisView's insightText). */
+   * translation here (see composables/useInsightText). */
   message: string
   threshold: number | null
   value: number | null
   /** The pieces of the sentence (dates, amounts, ids), so it can be worded
-   * in the viewer's language. Absent from older servers. */
-  params?: Record<string, string | number>
+   * in the viewer's language. */
+  params: Record<string, string | number | InsightBranch[]>
+  link: InsightLink | null
 }
 
 export interface MonthlyAnalysis {
@@ -104,7 +171,9 @@ export interface MonthlyAnalysis {
   highestRevenueDay: { date: string; revenue: number } | null
   lowestRevenueDay: { date: string; revenue: number } | null
   dailyTrend: DailyTrendPoint[]
-  paymentMethodBreakdown: PaymentMethodAmount[]
+  paymentMethodGroups: PaymentMethodGroup[]
+  comparison: PeriodComparison
+  outlook: MonthOutlook | null
   supplierRanking: SupplierRankingRow[]
   expenseByCategory: ExpenseCategoryRow[]
   taxBreakdown: TaxBreakdownRow[]
@@ -120,8 +189,8 @@ interface MonthlyAnalysisDto extends Omit<
   'expenses' | 'fixedExpenses' | 'previousFixedExpenses' | 'fixedExpensesDeltaPct' | 'wagesTotal' | 'estimatedPaymentFees' |
   'estimatedOperatingProfitExclWages' | 'estimatedOperatingProfitInclWages' |
   'tentativeOperatingGap' | 'dailyAverageRevenue' | 'highestRevenueDay' |
-  'lowestRevenueDay' | 'dailyTrend' | 'paymentMethodBreakdown' | 'supplierRanking' |
-  'expenseByCategory' | 'taxBreakdown' | 'weekdayAverages' | 'branchComparison'
+  'lowestRevenueDay' | 'dailyTrend' | 'paymentMethodGroups' | 'outlook' | 'supplierRanking' |
+  'expenseByCategory' | 'taxBreakdown' | 'weekdayAverages' | 'branchComparison' | 'dailyDetail'
 > {
   revenue: string
   previousRevenue: string
@@ -141,13 +210,15 @@ interface MonthlyAnalysisDto extends Omit<
   dailyAverageRevenue: string
   highestRevenueDay: { date: string; revenue: string } | null
   lowestRevenueDay: { date: string; revenue: string } | null
-  dailyTrend: { date: string; revenue: string; customers: number; avgSpend: string; purchasing: string }[]
-  paymentMethodBreakdown: { paymentMethodId: string; amount: string; feeRate?: string; estimatedFee?: string }[]
+  dailyTrend: { date: string; revenue: string; customers: number; avgSpend: string; purchasing: string; usual: string | null }[]
+  paymentMethodGroups: PaymentMethodGroupDto[]
+  outlook: MonthOutlookDto | null
   supplierRanking: { supplierId: string; supplierName: string; amount: string }[]
   expenseByCategory?: { category: string; nameJa: string; nameZh: string; dailyAmount: string; fixedAmount: string; totalAmount: string }[]
   taxBreakdown?: { taxRate: string; purchasing: string; expenses: string; fixedExpenses: string; total: string }[]
   weekdayAverages: { weekday: number; nameZh: string; nameJa: string; averageRevenue: string | null }[]
   branchComparison: { branchId: string; revenue: string; previousRevenue: string; deltaPct: number | null }[] | null
+  dailyDetail: (Omit<DailyDetailRow, 'revenue' | 'avgSpend'> & { revenue: string; avgSpend: string })[]
 }
 
 function fromDto(dto: MonthlyAnalysisDto): MonthlyAnalysis {
@@ -180,13 +251,14 @@ function fromDto(dto: MonthlyAnalysisDto): MonthlyAnalysis {
     dailyTrend: dto.dailyTrend.map((p) => ({
       date: p.date, revenue: Number(p.revenue), customers: p.customers,
       avgSpend: Number(p.avgSpend), purchasing: Number(p.purchasing),
+      usual: p.usual === null ? null : Number(p.usual),
     })),
-    paymentMethodBreakdown: dto.paymentMethodBreakdown.map((p) => ({
-      paymentMethodId: p.paymentMethodId,
-      amount: Number(p.amount),
-      feeRate: Number(p.feeRate ?? 0),
-      estimatedFee: Number(p.estimatedFee ?? 0),
-    })),
+    paymentMethodGroups: dto.paymentMethodGroups.map(fromPaymentMethodGroupDto),
+    outlook: dto.outlook && {
+      ...dto.outlook,
+      forecast: dto.outlook.forecast === null ? null : Number(dto.outlook.forecast),
+      target: dto.outlook.target === null ? null : Number(dto.outlook.target),
+    },
     supplierRanking: dto.supplierRanking.map((s) => ({
       supplierId: s.supplierId, supplierName: s.supplierName, amount: Number(s.amount),
     })),
@@ -215,6 +287,7 @@ function fromDto(dto: MonthlyAnalysisDto): MonthlyAnalysis {
           previousRevenue: Number(b.previousRevenue), deltaPct: b.deltaPct,
         }))
       : null,
+    dailyDetail: dto.dailyDetail.map((d) => ({ ...d, revenue: Number(d.revenue), avgSpend: Number(d.avgSpend) })),
   }
 }
 

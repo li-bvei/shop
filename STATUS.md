@@ -1,20 +1,21 @@
 # shop 当前进度
 
-最后更新：2026-12-29（复核 `12_REVIEW_2026-12-29.md` 的全部修复并补上漏洞，后端 725/725、前端 40/40；复核修改未提交、未部署。**已推送的 `9c04146` 缺文件，不能部署**，见下方第一条；请在每次工作结束时更新）
+最后更新：2026-12-29（`c8657c4` 已推送并部署到 https://shop-stamp.com ：12-29 任务书的全部修复、复核补修、供应商分店一键付款；请在每次工作结束时更新）
 
 ## 当前分支
-`main`（最近推送 `9c04146`，缺文件、不能部署；线上仍是 2026-12-27 部署的 `bf949f7`）
+`main`（线上运行 `c8657c4`，2026-12-29 部署；不要部署缺文件的 `9c04146`）
 
 ## 最近完成
-- 12-29 复核与补修（未提交/未部署）：
-  - **`9c04146`（已推送）后端无法启动**：漏提交 `accounts/{models,serializers,urls,views}.py`、`accounts/migrations/0006_user_token_version_alter_user_role.py`、`src/api/accounts.ts`。补齐这 6 个文件之前不要部署
+- 12-29 部署 `c8657c4`：15 个迁移成功，部署前后各表数量一致（日报 554、进货 7992、员工 25、京都 289、大饼 1226），税率全部保持空白；真实店铺各账号的主要接口都返回 200；演示店在线上还原并登录约 7 秒。未验证：真手机、实际打印、CSV 导入银行/会计软件
+- 12-29 复核与补修（已随 `c8657c4` 部署）：
+  - **`9c04146`（已推送）后端无法启动**：漏提交 `accounts/{models,serializers,urls,views}.py`、`accounts/migrations/0006_user_token_version_alter_user_role.py`、`src/api/accounts.ts`。已在 `c8657c4` 补齐
   - 供应商付款：部分分店已付时，转账一览、月末自检、经营雷达、税理士资料只算剩余未付（之前会把已付分店再列一次）；手动改过的应付额也计入；页面显示「剩 ¥… 未付」和各分店「已付」
   - 供应商「全部分店」视图：每家分店的「未付 / 已付」可直接点击切换；点总的「未付」只结清剩下的分店，先付的分店保留原付款日
   - 请求书：状态和收款日只能通过「发行 / 标记已收款 / 取消收款」修改（之前可直接改状态，绕过月结锁定，或改回草稿后删除）；换分店、取消或改动收款也检查月结锁定；新增「取消收款」按钮
   - 演示店：还原失败或正忙时访客仍可进入；旧版演示数据上重跑 `seed_customer_demo` 不再出现两套数据；gunicorn 超时改为 60 秒；过期时不再多弹一条红色「意外错误」
   - 供应商、请求书表格在 1360px 宽度下可完整显示操作列
   - 新增回归测试 7 项（`organizations/tests_review_2026_12_29.py` 的 `ReviewFollowUpTests`）
-- 12-29 按 `docs/ai-handoff/12_REVIEW_2026-12-29.md` 完成全部修复与定稿需求（未提交/未部署，新增 2 个 migration：`organizations 0010_a2_default_switches`、`organizations 0011_demostate_demosession`，同步调整未提交的 `purchasing 0009`、`dashboard 0001`、`billing 0001` 默认税率为空 `''`）：
+- 12-29 按 `docs/ai-handoff/12_REVIEW_2026-12-29.md` 完成全部修复与定稿需求（已随 `c8657c4` 部署，新增 2 个 migration：`organizations 0010_a2_default_switches`、`organizations 0011_demostate_demosession`，同步调整未提交的 `purchasing 0009`、`dashboard 0001`、`billing 0001` 默认税率为空 `''`）：
   - **阻断项 B1～B4**：
     - B1：转义 `zh.ts`/`ja.ts` 全部 6 处未转义 `@` 为 `{'@'}`，修复生产构建后 `/register` 白屏；新增 `tests/i18nCompile.test.ts` 用 `@intlify/message-compiler` 编译全量中/日文词条并校验键一致性
     - B2：补齐月次締め锁定的 4 处绕过口（日报改日期移出/移入已锁月、月度固定费改月份、供应商月度应付款手动覆盖、请求书新增/编辑/删除/发行/收款），统一返回 403 `month-closed`
@@ -124,7 +125,7 @@
 - 上线迁移前检查（B5）：生产环境执行 `migrate` 前先查 `SELECT organization_id, jan_code, COUNT(*) FROM inventory_product WHERE jan_code IS NOT NULL AND jan_code != '' GROUP BY organization_id, jan_code HAVING COUNT(*) > 1;` 确认无重复条码；首次更新线上演示数据时先执行 `seed_customer_demo --purge --confirm` 再 `seed_customer_demo --confirm`（C12）
 
 ## 部署状态
-- 线上 = `bf949f7`（2026-12-27 部署，已应用 `lottery 0005`；外网检查正常）
+- 线上 = `c8657c4`（2026-12-29 部署，15 个迁移已应用；外网检查正常）
 - 服务器内存紧张（1.7G 内存，3G swap 几乎用满），改为在 Mac 上构建镜像再上传，步骤和回滚命令见
   `docs/ai-handoff/04_DEPLOYMENT_RUNBOOK.md`「最近一次生产部署」
 

@@ -12,7 +12,7 @@
 
 ## 最近一次生产部署
 
-- 日期：2026-12-27，提交 `bf949f7`（从 `2aa6a1d` 升级），迁移 `lottery.0005`（只新增字段）。
+- 日期：2026-12-29，提交 `c8657c4`（从 `bf949f7` 升级），15 个迁移（accounts 0006、organizations 0007～0011、branches 0004、billing 0001、dailyreports 0005、dashboard 0001～0002、inventory 0002、paymentmethods 0004、purchasing 0009、staff 0005）。数据库容器因配置变化一起重建，网站中断不到一分钟。
 - 服务器内存紧张（1.7G 内存，3G swap 几乎用满，同机还有其他项目），没有在服务器上构建，改为本机构建后上传：
 
   ```bash
@@ -28,13 +28,9 @@
   docker compose up -d --no-build backend frontend
   ```
 
-- 部署前数据库备份：服务器 `/root/shop-backups/shop-before-bf949f7-20261227-214238.sql.gz`（导入京都数据之前）（用 `ssh … 'bash -s' < 脚本` 时，`docker compose exec -T` 要加 `</dev/null`，否则会读掉脚本剩下的部分）。
-- 回滚（服务器上保留了旧镜像 `2aa6a1d`、`0971230`、`bc6bab8`）。数据库不用退回：`lottery 0005` 的两个字段有数据库默认值，退回 `2aa6a1d` 仍可正常新增记录。退回更早的版本时，新增京都记录会报错（`lottery_kyotorecord.won` 不能为空且没有默认值）：
-
-  ```bash
-  cd /www/wwwroot/shop && docker tag shop-backend:2aa6a1d shop-backend:latest && docker tag shop-frontend:2aa6a1d shop-frontend:latest && docker compose up -d --no-build backend frontend
-  ```
-
+- 部署前数据库备份：服务器 `/root/shop-backups/shop-before-c8657c4-20261229-215715.sql.gz`（用 `ssh … 'bash -s' < 脚本` 时，`docker compose exec -T` 要加 `</dev/null`，否则会读掉脚本剩下的部分）。
+- 回滚（未演练）：服务器上保留了旧镜像 `bf949f7`、`2aa6a1d`、`0971230`、`bc6bab8`。这次新增了很多没有数据库默认值的必填字段，**只退镜像的话，旧版本新增进货、店铺等记录会报错**，必须同时恢复上面的备份，部署之后录入的数据会丢失。所以优先向前修复，只有新版本完全不能用时才回滚：停 backend → 清空并重建数据库 → 导入备份 → 把两个 `bf949f7` 镜像标成 `latest` → `docker compose up -d --no-build backend frontend`。
+- 8082 端口现在只监听 `127.0.0.1`，只能经宝塔（`https://shop-stamp.com`）访问，`http://<服务器IP>:8082` 打不开是正常的。
 - 在服务器上用 `http://localhost:8082` 检查接口会返回 400（域名白名单），要加 `-H "Host: shop-stamp.com"`。
 
 ## 更早的生产部署（2026-09-18）

@@ -21,6 +21,7 @@ export interface StaffMember {
   employmentType: EmploymentType
   hireDate: string | null
   leaveDate: string | null
+  weeklyHoursLimit: number | null
   note: string
   wageSetting: StaffWageSetting | null
 }
@@ -36,6 +37,7 @@ interface StaffDto {
   employment_type: EmploymentType
   hire_date: string | null
   leave_date: string | null
+  weekly_hours_limit?: string | number | null
   note: string
   wage_setting: {
     hourly_rate: string | number
@@ -57,6 +59,7 @@ function fromDto(dto: StaffDto): StaffMember {
     employmentType: dto.employment_type,
     hireDate: dto.hire_date,
     leaveDate: dto.leave_date,
+    weeklyHoursLimit: dto.weekly_hours_limit != null && dto.weekly_hours_limit !== '' ? Number(dto.weekly_hours_limit) : null,
     note: dto.note,
     wageSetting: dto.wage_setting ? {
       hourlyRate: Number(dto.wage_setting.hourly_rate),
@@ -78,6 +81,7 @@ function toDto(payload: Omit<StaffMember, 'id'>) {
     employment_type: payload.employmentType,
     hire_date: payload.hireDate,
     leave_date: payload.leaveDate,
+    weekly_hours_limit: payload.weeklyHoursLimit,
     note: payload.note,
     wage_setting: payload.wageSetting ? {
       hourly_rate: payload.wageSetting.hourlyRate,

@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /lottery
+Disallow: /platform
+Disallow: /admin
+Disallow: /api

@@ -2,62 +2,118 @@ import jsPDF from 'jspdf'
 import html2canvas from 'html2canvas'
 import { encode as encodePng } from 'fast-png'
 
-const A4_WIDTH_MM = 210
-const A4_HEIGHT_MM = 297
-const MARGIN_MM = 10
-const USABLE_WIDTH_MM = A4_WIDTH_MM - MARGIN_MM * 2
-const USABLE_HEIGHT_MM = A4_HEIGHT_MM - MARGIN_MM * 2
+const A4_PORTRAIT_W_MM = 210
+const A4_PORTRAIT_H_MM = 297
+const MARGIN_MM = 12
 
-/**
- * The offscreen-node height (in the same CSS-px units as the `widthPx` a
- * report builder renders at), above which downloadElementAsPdf's own
- * "shrink to fit" would have to shrink the page below its natural font
- * sizes. A report that needs to guarantee readable text — never satisfying
- * "fits one page" by silently shrinking the whole document — measures its
- * built content against this before deciding whether to lay it out as one
- * page or split it across several (see MonthlyAnalysisView.vue's PDF
- * builder for the paginate-only-if-it-doesn't-fit logic this exists for).
- */
-export function estimateUnshrunkHeightPx(widthPx: number): number {
-  return USABLE_HEIGHT_MM * (widthPx / USABLE_WIDTH_MM)
+function pageDimensions(orientation: 'portrait' | 'landscape' = 'portrait') {
+  const w = orientation === 'landscape' ? A4_PORTRAIT_H_MM : A4_PORTRAIT_W_MM
+  const h = orientation === 'landscape' ? A4_PORTRAIT_W_MM : A4_PORTRAIT_H_MM
+  return {
+    widthMm: w,
+    heightMm: h,
+    usableWidthMm: w - MARGIN_MM * 2,
+    usableHeightMm: h - MARGIN_MM * 2,
+  }
 }
 
-function computeImagePlacement(canvas: { width: number; height: number }) {
+/**
+ * Eco-Print Design Tokens (strictly pure white #FFFFFF surfaces, zero heavy
+ * solid fills, high-contrast linework that looks crisp in both color and B&W
+ * laser print).
+ */
+export const ECO_THEME_A = {
+  accent: '#0D9488',       // Modern SaaS Teal
+  accentSoft: '#14B8A6',
+  ink: '#1E293B',          // Deep Slate (primary text)
+  muted: '#64748B',        // Secondary text
+  border: '#CBD5E1',       // Card / outer borders
+  hairline: '#E2E8F0',     // Table row dividers
+  danger: '#DC2626',
+  bg: '#FFFFFF',
+} as const
+
+export const ECO_THEME_B = {
+  accent: '#5C4033',       // Warm Hospitality Brown
+  secondary: '#556B2F',    // Olive Green
+  weekend: '#C2410C',      // Warm Terracotta (Sunday / Off text only)
+  saturday: '#475569',     // Cool Slate (Saturday text only)
+  ink: '#292524',          // Warm Charcoal
+  muted: '#78716C',        // Warm Stone
+  border: '#D6D3D1',       // Fine gridlines
+  hairline: '#E7E5E4',
+  bg: '#FFFFFF',
+} as const
+
+export const REPORT_PDF_FONT =
+  '"Noto Sans JP", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "Meiryo", sans-serif'
+
+export const REPORT_PDF_TEXT = {
+  title: { fontSize: '21px', fontWeight: '800' },
+  reportType: { fontSize: '15px', fontWeight: '800' },
+  sectionTitle: { fontSize: '13.5px', fontWeight: '800' },
+  body: { fontSize: '12px', fontWeight: '400' },
+  heroLabel: { fontSize: '10.5px', fontWeight: '700' },
+  heroValue: { fontSize: '22px', fontWeight: '800' },
+} as const
+
+/**
+ * The offscreen-node height (in the same CSS-px units as `widthPx`) above
+ * which a single A4 page would have to shrink below natural font size.
+ */
+export function estimateUnshrunkHeightPx(
+  widthPx: number,
+  orientation: 'portrait' | 'landscape' = 'portrait',
+): number {
+  const { usableWidthMm, usableHeightMm } = pageDimensions(orientation)
+  return usableHeightMm * (widthPx / usableWidthMm)
+}
+
+function computeImagePlacement(
+  canvas: { width: number; height: number },
+  orientation: 'portrait' | 'landscape' = 'portrait',
+) {
+  const { usableWidthMm, usableHeightMm } = pageDimensions(orientation)
   const canvasAspectRatio = canvas.height / canvas.width
-  let renderWidthMm = USABLE_WIDTH_MM
+  let renderWidthMm = usableWidthMm
   let renderHeightMm = renderWidthMm * canvasAspectRatio
-  if (renderHeightMm > USABLE_HEIGHT_MM) {
-    renderHeightMm = USABLE_HEIGHT_MM
+  if (renderHeightMm > usableHeightMm) {
+    renderHeightMm = usableHeightMm
     renderWidthMm = renderHeightMm / canvasAspectRatio
   }
-  const xOffset = MARGIN_MM + (USABLE_WIDTH_MM - renderWidthMm) / 2
+  const xOffset = MARGIN_MM + (usableWidthMm - renderWidthMm) / 2
   const yOffset = MARGIN_MM
   return { renderWidthMm, renderHeightMm, xOffset, yOffset }
 }
 
-// scale 1.5 is plenty for a text/lines table (this isn't a photo) — PNG at
-// scale 2 was producing multi-megabyte files for a single page of text,
-// since a screenshot-of-text compresses far worse than the same content
-// would as native vector text. JPEG trades imperceptible edge softness on
-// the (already-small) table text for a much smaller file.
+export interface PdfPagesOptions {
+  /** Crisp lossless color PNG at 2.5x (~240-290 dpi). Default true so Eco-Print
+   * Teal (#0D9488), Warm Brown (#5C4033) & red stamps print razor-sharp. */
+  colorCrisp?: boolean
+  /** 16-level greyscale lossless PNG at 3x (used by /lottery monochrome print). */
+  sharpText?: boolean
+  orientation?: 'portrait' | 'landscape'
+}
+
 async function rasterize(element: HTMLElement) {
   return html2canvas(element, { scale: 1.5, backgroundColor: '#ffffff' })
 }
 
-export interface PdfPagesOptions {
-  /** For pages of black text on white: print resolution (about 290 dpi) and
-   * no JPEG blur. Colors come out as 16 shades of grey, which is what keeps
-   * these files smaller than the blurrier JPEG ones. */
-  sharpText?: boolean
+async function rasterizeColorCrisp(element: HTMLElement) {
+  return html2canvas(element, {
+    scale: 2.5,
+    backgroundColor: '#ffffff',
+    ignoreElements: (node) =>
+      document.body.contains(node) && !node.contains(element) && !element.contains(node),
+  })
 }
 
 async function rasterizeSharp(element: HTMLElement) {
   const canvas = await html2canvas(element, {
     scale: 3,
     backgroundColor: '#ffffff',
-    // Only this page is copied, not the app and the other pages as well: the
-    // time must not grow with the square of the number of pages.
-    ignoreElements: (node) => document.body.contains(node) && !node.contains(element) && !element.contains(node),
+    ignoreElements: (node) =>
+      document.body.contains(node) && !node.contains(element) && !element.contains(node),
   })
   const { width, height } = canvas
   const pixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data
@@ -66,62 +122,88 @@ async function rasterizeSharp(element: HTMLElement) {
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const at = (y * width + x) * 4
-      const grey = Math.round((pixels[at]! * 0.299 + pixels[at + 1]! * 0.587 + pixels[at + 2]! * 0.114) / 17)
+      const grey = Math.round(
+        (pixels[at]! * 0.299 + pixels[at + 1]! * 0.587 + pixels[at + 2]! * 0.114) / 17,
+      )
       data[y * rowBytes + (x >> 1)]! |= x % 2 ? grey : grey << 4
     }
   }
-  // Free the pixels now: phones cap the memory all canvases may hold.
   canvas.width = 0
-  return { width, height, png: encodePng({ width, height, data, depth: 4, channels: 1 }, { zlib: { level: 1 } }) }
+  return {
+    width,
+    height,
+    png: encodePng({ width, height, data, depth: 4, channels: 1 }, { zlib: { level: 1 } }),
+  }
 }
 
-/**
- * Renders an offscreen DOM element to a single-page A4 PDF, scaling the
- * whole rendered image down (never up) to guarantee it fits on one page —
- * same "shrink to fit" principle as usePrintFit's zoom-to-fit printing,
- * just targeting a PDF blob instead of window.print(). Because the source
- * element is a purpose-built offscreen node (not the live app shell), the
- * old print bug — hidden siblings retaining their layout height and
- * leaving blank pages — can't happen here: there are no hidden siblings.
- */
-export async function downloadElementAsPdf(element: HTMLElement, filename: string) {
-  const canvas = await rasterize(element)
-  const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas)
-  const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' })
-  pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', xOffset, yOffset, renderWidthMm, renderHeightMm)
-  pdf.save(filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
+function resolveMode(options: PdfPagesOptions): 'color' | 'sharp' | 'jpeg' {
+  if (options.colorCrisp === true) return 'color'
+  if (options.sharpText === true && options.colorCrisp !== false) return 'sharp'
+  if (options.sharpText === false && options.colorCrisp === false) return 'jpeg'
+  return 'color'
 }
 
-/**
- * Same as downloadElementAsPdf, but one element per PDF page (jsPDF's
- * addPage() between each) — for a report whose content is legitimately
- * longer than one page (see renderOffscreenPagesToPdf) rather than a
- * document being forced onto extra blank pages.
- */
-export async function downloadElementsAsPdf(elements: HTMLElement[], filename: string, options: PdfPagesOptions = {}) {
-  const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' })
-  for (const [index, element] of elements.entries()) {
-    if (index > 0) pdf.addPage()
-    if (options.sharpText) {
-      const image = await rasterizeSharp(element)
-      const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(image)
-      // Without a compression level jsPDF stores the pixels as they are: 3 MB a page.
-      pdf.addImage(image.png, 'PNG', xOffset, yOffset, renderWidthMm, renderHeightMm, undefined, 'FAST')
-      continue
-    }
+export async function downloadElementAsPdf(
+  element: HTMLElement,
+  filename: string,
+  options: PdfPagesOptions = {},
+) {
+  const orientation = options.orientation ?? 'portrait'
+  const mode = resolveMode(options)
+  const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation })
+  if (mode === 'color') {
+    const canvas = await rasterizeColorCrisp(element)
+    const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas, orientation)
+    pdf.addImage(canvas.toDataURL('image/png'), 'PNG', xOffset, yOffset, renderWidthMm, renderHeightMm, undefined, 'FAST')
+    canvas.width = 0
+  } else if (mode === 'sharp') {
+    const image = await rasterizeSharp(element)
+    const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(image, orientation)
+    pdf.addImage(image.png, 'PNG', xOffset, yOffset, renderWidthMm, renderHeightMm, undefined, 'FAST')
+  } else {
     const canvas = await rasterize(element)
-    const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas)
+    const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas, orientation)
     pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', xOffset, yOffset, renderWidthMm, renderHeightMm)
+    canvas.width = 0
   }
   pdf.save(filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
 }
 
-/**
- * Builds a node positioned off-screen (not display:none — html2canvas
- * can't measure/rasterize an element with no layout box), runs `build`
- * to fill it in, captures it, then always tears it down again.
- */
-export async function renderOffscreenToPdf(filename: string, widthPx: number, build: (root: HTMLDivElement) => void) {
+export async function downloadElementsAsPdf(
+  elements: HTMLElement[],
+  filename: string,
+  options: PdfPagesOptions = {},
+) {
+  const orientation = options.orientation ?? 'portrait'
+  const mode = resolveMode(options)
+  const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation })
+  for (const [index, element] of elements.entries()) {
+    if (index > 0) pdf.addPage('a4', orientation)
+    if (mode === 'color') {
+      const canvas = await rasterizeColorCrisp(element)
+      const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas, orientation)
+      pdf.addImage(canvas.toDataURL('image/png'), 'PNG', xOffset, yOffset, renderWidthMm, renderHeightMm, undefined, 'FAST')
+      canvas.width = 0
+    } else if (mode === 'sharp') {
+      const image = await rasterizeSharp(element)
+      const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(image, orientation)
+      pdf.addImage(image.png, 'PNG', xOffset, yOffset, renderWidthMm, renderHeightMm, undefined, 'FAST')
+    } else {
+      const canvas = await rasterize(element)
+      const { renderWidthMm, renderHeightMm, xOffset, yOffset } = computeImagePlacement(canvas, orientation)
+      pdf.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', xOffset, yOffset, renderWidthMm, renderHeightMm)
+      canvas.width = 0
+    }
+  }
+  pdf.save(filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
+}
+
+export async function renderOffscreenToPdf(
+  filename: string,
+  widthPx: number,
+  build: (root: HTMLDivElement) => void,
+  options: PdfPagesOptions = {},
+) {
   const root = document.createElement('div')
   root.style.position = 'fixed'
   root.style.top = '0'
@@ -131,35 +213,14 @@ export async function renderOffscreenToPdf(filename: string, widthPx: number, bu
   document.body.appendChild(root)
   try {
     build(root)
-    await downloadElementAsPdf(root, filename)
+    await downloadElementAsPdf(root, filename, options)
   } finally {
     document.body.removeChild(root)
   }
 }
 
-/** Class marking one logical report page inside a multi-page document (see
- * buildPagesInHost). Only the *print* path needs it — the page-break rules
- * keyed off it live in global.css — but every page carries it so the node
- * tree a PDF is rasterized from and the node tree the browser paginates are
- * byte-for-byte the same document. */
 export const REPORT_PAGE_CLASS = 'report-page'
 
-/**
- * Fills `host` with as many logical report pages as `build` asks for, and
- * returns them in order. Each page is a `widthPx`-wide node carrying the
- * shared report base styling (white background, black text, the report
- * font, the shared padding) — not just the first one. A continuation page
- * that skipped this would inherit whatever theme colors happen to be active
- * on <body> (dark mode text on a white page, for instance), since it's a
- * plain div with nothing else setting its color/background.
- *
- * Shared by both report destinations — `renderOffscreenPagesToPdf` (host
- * off-screen, pages rasterized into a PDF) and a page's print flow (host is
- * the `.print-only-document` node the browser paginates). That sharing is
- * the point: the printed document and the downloaded PDF are built by the
- * same builder into the same node structure, so their content, pagination,
- * headers and amount formatting cannot drift apart.
- */
 export function buildPagesInHost(
   host: HTMLElement,
   widthPx: number,
@@ -179,15 +240,6 @@ export function buildPagesInHost(
   return pages
 }
 
-/**
- * Multi-page counterpart of renderOffscreenToPdf: `build` receives an
- * `addPage()` function it can call as many times as it needs logical pages,
- * each returning a fresh offscreen node (widthPx wide) to fill in; every
- * page is rasterized and written to the PDF independently via
- * downloadElementsAsPdf, so a table row is never split mid-row across two
- * pages — pagination happens at whichever `addPage()` calls the builder
- * chose, not by an image being cut in half.
- */
 export async function renderOffscreenPagesToPdf(
   filename: string,
   widthPx: number,
@@ -206,13 +258,6 @@ export async function renderOffscreenPagesToPdf(
   }
 }
 
-/**
- * Tiny DOM-builder shared by every "hand-built offscreen PDF" (as opposed
- * to screenshotting a live, on-screen element) — creates `tag`, applies
- * `styles` as literal inline CSS (never a theme variable or an Element
- * Plus component, so these documents render identically regardless of the
- * viewer's light/dark theme), and optionally sets its text content.
- */
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   styles: Partial<CSSStyleDeclaration>,
@@ -224,163 +269,325 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return node
 }
 
-/**
- * One shared visual spec for every hand-built report PDF (daily/monthly/
- * yearly) so their font sizes can't drift apart from each other again —
- * daily's own spec (already tuned and shipped) is the baseline every other
- * report is meant to match, not a separate, smaller-print style.
- */
-export const REPORT_PDF_FONT = '"Hiragino Sans", "Microsoft YaHei", sans-serif'
-
-export const REPORT_PDF_TEXT = {
-  title: { fontSize: '22px', fontWeight: '800' },
-  reportType: { fontSize: '18px', fontWeight: '800' },
-  sectionTitle: { fontSize: '14px', fontWeight: '800' },
-  body: { fontSize: '13px', fontWeight: '400' },
-  heroLabel: { fontSize: '11px', fontWeight: '700' },
-  heroValue: { fontSize: '24px', fontWeight: '800' },
-} as const
-
-/** Sets the page-independent base styles every report root needs — never a
- * theme variable or Element Plus class, so the document looks the same
- * regardless of the viewer's light/dark theme (see downloadElementAsPdf's
- * own doc comment for why). */
 export function styleReportRoot(root: HTMLElement) {
   root.style.fontFamily = REPORT_PDF_FONT
-  root.style.color = '#000000'
-  root.style.background = '#ffffff'
-  root.style.padding = '26px 30px'
+  root.style.color = ECO_THEME_A.ink
+  root.style.background = ECO_THEME_A.bg
+  root.style.padding = '22px 26px'
+  root.style.boxSizing = 'border-box'
+  root.style.lineHeight = '1.45'
 }
 
-/** The title-left / report-type-right header every report's first page
- * opens with (daily's existing header, extracted so monthly/yearly use the
- * exact same sizes instead of re-declaring their own). */
+export interface DocumentIssuerMeta {
+  orgName?: string
+  branchName?: string
+  postalCode?: string
+  address?: string
+  phone?: string
+  invoiceNumber?: string
+  representative?: string
+  printedAt?: string
+  englishSubtitle?: string
+  periodText?: string
+  docNumber?: string
+}
+
+/** Eco-Print pure-white horizontal issuer strip (company / store / T-number / rep). */
+export function buildIssuerMetaStrip(meta: DocumentIssuerMeta): HTMLDivElement {
+  const card = el('div', {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: '16px',
+    border: `1px solid ${ECO_THEME_A.border}`,
+    borderRadius: '8px',
+    padding: '10px 14px',
+    marginBottom: '14px',
+    backgroundColor: '#FFFFFF',
+    fontSize: '11px',
+    lineHeight: '1.55',
+    color: ECO_THEME_A.ink,
+  })
+
+  const left = el('div', { flex: '1.2', minWidth: '0' })
+  const orgLine = [meta.orgName, meta.branchName].filter(Boolean).join('　')
+  if (orgLine) {
+    left.appendChild(el('div', { fontSize: '12.5px', fontWeight: '800', color: ECO_THEME_A.ink }, orgLine))
+  }
+  const addrLine = [meta.postalCode ? `〒${meta.postalCode}` : '', meta.address].filter(Boolean).join(' ')
+  if (addrLine) {
+    left.appendChild(el('div', { color: ECO_THEME_A.muted }, addrLine))
+  }
+  if (meta.phone) {
+    left.appendChild(el('div', { color: ECO_THEME_A.muted }, `TEL: ${meta.phone}`))
+  }
+
+  const right = el('div', { textAlign: 'right', flexShrink: '0' })
+  if (meta.invoiceNumber) {
+    right.appendChild(el('div', {
+      fontWeight: '700', color: ECO_THEME_A.ink, whiteSpace: 'nowrap',
+    }, `登録番号：${meta.invoiceNumber}`))
+  }
+  if (meta.representative) {
+    right.appendChild(el('div', {
+      fontWeight: '600', color: ECO_THEME_A.ink, whiteSpace: 'nowrap',
+    }, `担当・責任者：${meta.representative}`))
+  }
+  if (meta.printedAt) {
+    right.appendChild(el('div', {
+      color: ECO_THEME_A.muted, whiteSpace: 'nowrap',
+    }, `出力日：${meta.printedAt}`))
+  }
+
+  card.appendChild(left)
+  card.appendChild(right)
+  return card
+}
+
+/** Eco-Print compact right-aligned issuer block (kept for backwards compatibility). */
+export function buildIssuerMetaBlock(
+  meta: DocumentIssuerMeta,
+  labels: { invoicePrefix?: string; repLabel?: string; printedLabel?: string } = {},
+): HTMLDivElement {
+  const box = el('div', {
+    textAlign: 'right',
+    fontSize: '10.5px',
+    lineHeight: '1.55',
+    color: ECO_THEME_A.ink,
+  })
+  const heading = [meta.orgName, meta.branchName].filter(Boolean).join('　')
+  if (heading) box.appendChild(el('div', { fontSize: '12px', fontWeight: '800' }, heading))
+  const addr = [meta.postalCode ? `〒${meta.postalCode}` : '', meta.address].filter(Boolean).join(' ')
+  if (addr) box.appendChild(el('div', { color: ECO_THEME_A.muted }, addr))
+  const contactLine = [
+    meta.phone ? `TEL: ${meta.phone}` : '',
+    meta.invoiceNumber ? `${labels.invoicePrefix ?? '登録番号'}: ${meta.invoiceNumber}` : '',
+  ].filter(Boolean).join('　')
+  if (contactLine) box.appendChild(el('div', { fontWeight: '600', whiteSpace: 'nowrap' }, contactLine))
+  const metaLine = [
+    meta.representative ? `${labels.repLabel ?? '担当'}: ${meta.representative}` : '',
+    meta.printedAt ? `${labels.printedLabel ?? '出力日'}: ${meta.printedAt}` : '',
+  ].filter(Boolean).join('　')
+  if (metaLine) box.appendChild(el('div', { color: ECO_THEME_A.muted, whiteSpace: 'nowrap' }, metaLine))
+  return box
+}
+
+/**
+ * Eco-Print 3-box Japanese approval stamp strip (`承認` / `確認` / `担当`),
+ * pure white background, clean thin border, zero ink fill.
+ */
+export function buildApprovalStampBar(
+  labels: [string, string, string] = ['承認', '確認', '担当'],
+  borderColor: string = ECO_THEME_A.border,
+  labelColor: string = ECO_THEME_A.muted,
+): HTMLDivElement {
+  const wrap = el('div', { display: 'flex', justifyContent: 'flex-end', marginTop: '16px' })
+  const table = el('table', {
+    borderCollapse: 'collapse',
+    fontSize: '10px',
+    textAlign: 'center',
+    backgroundColor: '#FFFFFF',
+  })
+  const head = document.createElement('tr')
+  const body = document.createElement('tr')
+  for (const label of labels) {
+    head.appendChild(el('th', {
+      width: '58px',
+      padding: '3px 4px',
+      border: `1px solid ${borderColor}`,
+      backgroundColor: '#FFFFFF',
+      fontWeight: '700',
+      color: labelColor,
+      letterSpacing: '0.12em',
+    }, label))
+    body.appendChild(el('td', {
+      width: '58px',
+      height: '48px',
+      border: `1px solid ${borderColor}`,
+      backgroundColor: '#FFFFFF',
+    }))
+  }
+  table.appendChild(head)
+  table.appendChild(body)
+  wrap.appendChild(table)
+  return wrap
+}
+
+/**
+ * Theme A (Modern Minimal SaaS Eco-Print) Document Header:
+ * Left: Bold Japanese title + Teal uppercase English subtitle (never wraps date!).
+ * Right: Clean Teal-bordered capsule badge + period / printed date (nowrap).
+ * Bottom: Crisp 2px solid Teal (#0D9488) accent rule.
+ * Optionally renders the pure-white issuer strip directly beneath.
+ */
 export function buildReportHeader(
   titleContent: string | HTMLElement,
   reportTypeText: string,
+  issuer?: DocumentIssuerMeta,
+): HTMLDivElement {
+  const container = el('div', { marginBottom: '12px' })
+
+  const header = el('div', {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'flex-end',
+    gap: '16px',
+    borderBottom: `2.5px solid ${ECO_THEME_A.accent}`,
+    paddingBottom: '10px',
+    marginBottom: issuer ? '10px' : '0',
+  })
+
+  const left = el('div', { minWidth: '0', flex: '1' })
+  if (issuer?.englishSubtitle) {
+    left.appendChild(el('div', {
+      fontSize: '9.5px',
+      fontWeight: '800',
+      letterSpacing: '0.14em',
+      color: ECO_THEME_A.accent,
+      textTransform: 'uppercase',
+      marginBottom: '2px',
+    }, issuer.englishSubtitle))
+  }
+  if (typeof titleContent === 'string') {
+    left.appendChild(el('div', {
+      fontSize: REPORT_PDF_TEXT.title.fontSize,
+      fontWeight: REPORT_PDF_TEXT.title.fontWeight,
+      color: ECO_THEME_A.ink,
+      lineHeight: '1.25',
+      whiteSpace: 'nowrap',
+    }, titleContent))
+  } else {
+    left.appendChild(titleContent)
+  }
+  header.appendChild(left)
+
+  const right = el('div', { textAlign: 'right', flexShrink: '0' })
+  right.appendChild(el('div', {
+    display: 'inline-block',
+    border: `1.5px solid ${ECO_THEME_A.accent}`,
+    borderRadius: '999px',
+    padding: '2px 12px',
+    fontSize: '11.5px',
+    fontWeight: '800',
+    color: ECO_THEME_A.accent,
+    backgroundColor: '#FFFFFF',
+    whiteSpace: 'nowrap',
+  }, reportTypeText))
+  if (issuer?.docNumber) {
+    right.appendChild(el('div', {
+      fontSize: '10.5px', fontWeight: '700', color: ECO_THEME_A.ink, marginTop: '4px', whiteSpace: 'nowrap',
+    }, `No. ${issuer.docNumber}`))
+  }
+  if (issuer?.periodText) {
+    right.appendChild(el('div', {
+      fontSize: '11px', fontWeight: '700', color: ECO_THEME_A.ink, marginTop: '3px', whiteSpace: 'nowrap',
+    }, issuer.periodText))
+  }
+  header.appendChild(right)
+  container.appendChild(header)
+
+  if (
+    issuer
+    && (issuer.orgName || issuer.branchName || issuer.address || issuer.phone || issuer.invoiceNumber || issuer.representative || issuer.printedAt)
+  ) {
+    container.appendChild(buildIssuerMetaStrip(issuer))
+  }
+  return container
+}
+
+export function buildReportContinuationHeader(
+  titleText: string,
+  reportTypeText: string,
+  accentColor: string = ECO_THEME_A.accent,
 ): HTMLDivElement {
   const header = el('div', {
-    display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end',
-    borderBottom: '2px solid #333', paddingBottom: '10px', marginBottom: '14px',
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'baseline',
+    borderBottom: `1.5px solid ${accentColor}`,
+    paddingBottom: '6px',
+    marginBottom: '12px',
   })
-  const left = typeof titleContent === 'string'
-    ? el('div', { fontSize: REPORT_PDF_TEXT.title.fontSize, fontWeight: REPORT_PDF_TEXT.title.fontWeight }, titleContent)
-    : titleContent
-  header.appendChild(left)
-  header.appendChild(el('div', { fontSize: REPORT_PDF_TEXT.reportType.fontSize, fontWeight: REPORT_PDF_TEXT.reportType.fontWeight }, reportTypeText))
+  header.appendChild(el('div', {
+    fontSize: '13px', fontWeight: '800', color: ECO_THEME_A.ink, whiteSpace: 'nowrap',
+  }, titleText))
+  header.appendChild(el('div', {
+    fontSize: '11px', fontWeight: '700', color: ECO_THEME_A.muted, whiteSpace: 'nowrap',
+  }, reportTypeText))
   return header
 }
 
-/** A slimmer header repeated at the top of every continuation page (task:
- * "每页重复报告名称、期间和表格表头") — smaller than the first page's since
- * it isn't the page's main heading, but still well above the 10–11px floor. */
-export function buildReportContinuationHeader(titleText: string, reportTypeText: string): HTMLDivElement {
-  const header = el('div', {
-    display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
-    borderBottom: '1.5px solid #333', paddingBottom: '6px', marginBottom: '10px',
-  })
-  header.appendChild(el('div', { fontSize: '15px', fontWeight: '800' }, titleText))
-  header.appendChild(el('div', { fontSize: '12px', fontWeight: '700', color: '#555' }, reportTypeText))
-  return header
-}
-
-/** The bordered-bottom section label used before every table/group (payment
- * methods, supplier ranking, cash register, expenses, daily/monthly detail
- * — previously re-declared with the same literal styles in each report). */
 export function reportSectionTitle(text: string): HTMLDivElement {
   return el('div', {
-    fontSize: REPORT_PDF_TEXT.sectionTitle.fontSize, fontWeight: REPORT_PDF_TEXT.sectionTitle.fontWeight,
-    marginBottom: '6px', borderBottom: '1px solid #999', paddingBottom: '3px',
+    fontSize: REPORT_PDF_TEXT.sectionTitle.fontSize,
+    fontWeight: REPORT_PDF_TEXT.sectionTitle.fontWeight,
+    color: ECO_THEME_A.ink,
+    marginBottom: '8px',
+    marginTop: '4px',
+    borderLeft: `3px solid ${ECO_THEME_A.accent}`,
+    paddingLeft: '9px',
+    lineHeight: '1.3',
   }, text)
 }
 
-// ---------------------------------------------------------------------------
-// Table cells shared by every hand-built report document. The amount cell
-// exists so "right-aligned, tabular-figure, accounting-formatted" is stated
-// exactly once rather than re-declared at each of the ~10 call sites that
-// render money into a report — which is how the daily and monthly reports
-// drifted into showing the same amount two different ways.
-// ---------------------------------------------------------------------------
-
 const CELL_BASE: Partial<CSSStyleDeclaration> = {
-  padding: '5px 7px',
-  borderBottom: '1px solid #ccc',
+  padding: '6px 8px',
+  borderBottom: `1px solid ${ECO_THEME_A.hairline}`,
   fontSize: REPORT_PDF_TEXT.body.fontSize,
+  color: ECO_THEME_A.ink,
+  backgroundColor: '#FFFFFF',
 }
 
-/** A text cell (labels, dates, names) — left-aligned, and allowed to wrap
- * rather than being clipped, so a long supplier or branch name stays fully
- * readable in the document instead of ending in an ellipsis. */
-export function reportTextCell(text: string, options: { bold?: boolean } = {}): HTMLTableCellElement {
+export function reportTextCell(
+  text: string,
+  options: { bold?: boolean; nowrap?: boolean } = {},
+): HTMLTableCellElement {
   return el('td', {
     ...CELL_BASE,
     textAlign: 'left',
     fontWeight: options.bold ? '700' : '400',
-    wordBreak: 'break-word',
+    whiteSpace: options.nowrap ? 'nowrap' : 'normal',
+    wordBreak: options.nowrap ? 'normal' : 'break-word',
   }, text)
 }
 
-/**
- * An amount or count cell. Right-aligned and set in tabular figures
- * (`fontVariantNumeric`), so digits occupy identical widths and the column
- * reads as a column of numbers — the thing that makes a negative in
- * brackets line up under the positives above it. `text` is expected to come
- * from formatAccountingCurrency/formatAccountingNumber; this function
- * deliberately does no formatting of its own, so there is exactly one place
- * that decides how an amount reads (see utils/format.ts).
- */
-export function reportAmountCell(text: string, options: { bold?: boolean; muted?: boolean } = {}): HTMLTableCellElement {
+export function reportAmountCell(
+  text: string,
+  options: { bold?: boolean; muted?: boolean; accent?: boolean } = {},
+): HTMLTableCellElement {
   return el('td', {
     ...CELL_BASE,
     textAlign: 'right',
     whiteSpace: 'nowrap',
     fontVariantNumeric: 'tabular-nums',
-    fontWeight: options.bold ? '800' : '400',
-    ...(options.muted ? { color: '#666' } : {}),
+    fontWeight: options.bold ? '800' : '500',
+    color: options.accent ? ECO_THEME_A.accent : options.muted ? ECO_THEME_A.muted : ECO_THEME_A.ink,
   }, text)
 }
 
-/** A table header cell, aligned to match the column it heads — an amount
- * column's header is right-aligned over its own digits, which is what makes
- * a continuation page's repeated header line up with the rows under it. */
-export function reportHeaderCell(text: string, align: 'left' | 'right' = 'left'): HTMLTableCellElement {
+export function reportHeaderCell(
+  text: string,
+  align: 'left' | 'right' | 'center' = 'left',
+  width?: string,
+): HTMLTableCellElement {
   return el('th', {
-    padding: '6px 7px',
-    borderBottom: '1.5px solid #333',
+    ...(width ? { width } : {}),
+    padding: '7px 8px',
+    borderTop: `1px solid ${ECO_THEME_A.border}`,
+    borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+    backgroundColor: '#FFFFFF',
+    color: ECO_THEME_A.ink,
     textAlign: align,
     fontWeight: '800',
-    fontSize: REPORT_PDF_TEXT.body.fontSize,
-    whiteSpace: align === 'right' ? 'nowrap' : 'normal',
+    fontSize: '11.5px',
+    whiteSpace: 'nowrap',
   }, text)
 }
 
-/**
- * Flows a sequence of small blocks across as many pages as they need.
- *
- * The table-shaped reports paginate by row (see
- * utils/reports/analysisReport.ts, which has its own fit-whole-section-or
- * -chunk-by-row logic). A prose document — the in-app guide — has no rows;
- * it has headings, paragraphs and list items, and wants the plainest
- * possible rule: keep filling the current page, and start a new one the
- * moment something no longer fits.
- *
- * Callers append at PARAGRAPH granularity, never whole sections. That is
- * what keeps this simple and correct: every block is comfortably smaller
- * than a page, so "put it on a fresh page instead" always succeeds. A
- * block genuinely taller than a printable page would still overflow its
- * page rather than being split mid-sentence — appendBlock reports that by
- * returning false so a caller can decide, instead of silently producing a
- * clipped page.
- *
- * `keepWithNext` is how a heading avoids being orphaned at the foot of a
- * page: the heading and the block after it are measured together, and if
- * they don't both fit, the heading moves to the next page with its text.
- */
 export function createPageFlow(
   addPage: () => HTMLDivElement,
   options: {
     widthPx: number
-    /** Drawn at the top of every page after the first. */
     continuationHeader?: (page: HTMLDivElement, pageNumber: number) => void
   },
 ) {
@@ -405,15 +612,10 @@ export function createPageFlow(
     for (const node of nodes) page.removeChild(node)
     newPage()
     for (const node of nodes) page.appendChild(node)
-    // Still overflowing on a page of its own: the block is taller than a
-    // printable page. Keep it (losing content is worse than one tight
-    // page) and tell the caller.
     return fits()
   }
 
   return {
-    /** Appends `node`. With `keepWithNext`, holds it back until the
-     * following block arrives so the two are placed together. */
     appendBlock(node: HTMLElement, keepWithNext = false): boolean {
       if (keepWithNext) {
         pendingKeep.push(node)
@@ -423,8 +625,6 @@ export function createPageFlow(
       pendingKeep = []
       return place(nodes)
     },
-    /** Flushes any held-back block — call once at the end, so a document
-     * ending on a heading still renders that heading. */
     flush() {
       if (pendingKeep.length) {
         const nodes = pendingKeep
@@ -432,7 +632,6 @@ export function createPageFlow(
         place(nodes)
       }
     },
-    /** Starts the next block on a fresh page (a new top-level chapter). */
     breakPage() {
       this.flush()
       newPage()

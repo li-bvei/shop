@@ -1,14 +1,14 @@
 from rest_framework import serializers
-from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import BasePermission
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.permissions import SAFE_METHODS, BasePermission
 
 
 def branches_in_scope(user):
     """Branches `user` may reference in a request body: every branch of its
-    Organization for an admin, only its own branch otherwise."""
+    Organization for an admin or accountant, only its own branch otherwise."""
     from branches.models import Branch
 
-    if user.role == user.Role.ADMIN:
+    if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
         return Branch.objects.filter(organization_id=user.organization_id)
     return Branch.objects.filter(id=user.branch_id)
 
@@ -78,7 +78,7 @@ class BranchScopedQuerysetMixin(ScopedBranchFieldsMixin):
         qs = super().get_queryset()
         user = self.request.user
         relation_name = self.branch_field.removesuffix('_id')
-        if user.role == user.Role.ADMIN:
+        if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return qs.filter(**{f'{relation_name}__organization_id': user.organization_id})
         return qs.filter(**{self.branch_field: user.branch_id})
 
@@ -110,11 +110,14 @@ class BranchScopedQuerysetMixin(ScopedBranchFieldsMixin):
 
 class IsAdminRole(BasePermission):
     """Restricts a view to accounts with role='admin' — used for account/
-    branch management endpoints that only the chain admin should reach."""
+    branch management endpoints that only the chain admin should reach.
+    Also enforces subscription read-only guards on unsafe methods."""
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and user.role == user.Role.ADMIN)
+        if not (user and user.is_authenticated and user.role == user.Role.ADMIN):
+            return False
+        return EnforceReadOnlyRolesAndSubscription().has_permission(request, view)
 
 
 class IsPlatformSuperuser(BasePermission):
@@ -140,3 +143,30 @@ class DenyStaffRole(BasePermission):
     def has_permission(self, request, view):
         user = request.user
         return bool(user and user.is_authenticated and user.role != user.Role.STAFF)
+
+
+class EnforceReadOnlyRolesAndSubscription(BasePermission):
+    """Project-wide write guard for:
+      1. `accountant` (税理士/財務閲覧) accounts — strictly read-only across
+         all business endpoints (except own password/preference via view opt-in).
+      2. Expired subscriptions (`Organization.is_readonly_expired`) — tenants
+         whose trial/subscription ended may still inspect historical books and
+         download PDF/Excel/CSV/ZIP exports, never mutate records."""
+
+    def has_permission(self, request, view):
+        if request.method in SAFE_METHODS:
+            return True
+        user = request.user
+        if not user or not user.is_authenticated:
+            return True
+        if user.is_superuser:
+            return True
+        if user.role == user.Role.ACCOUNTANT and not getattr(view, 'allow_accountant_write', False):
+            raise PermissionDenied('accountant-read-only')
+        if (
+            getattr(user, 'organization_id', None)
+            and user.organization.is_readonly_expired
+            and not getattr(view, 'allow_expired_write', False)
+        ):
+            raise PermissionDenied('subscription-readonly')
+        return True

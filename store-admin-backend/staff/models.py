@@ -33,6 +33,10 @@ class StaffMember(models.Model):
     )
     hire_date = models.DateField(null=True, blank=True)
     leave_date = models.DateField(null=True, blank=True)
+    weekly_hours_limit = models.DecimalField(
+        max_digits=4, decimal_places=1, null=True, blank=True,
+        help_text='Optional weekly hours cap (e.g. 28.0 for international students in Japan).',
+    )
     note = models.TextField(blank=True)
 
     class Meta:

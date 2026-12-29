@@ -32,6 +32,8 @@ class DailyReport(models.Model):
     # day's float (see DailyReportViewSet.previous). Keyed like
     # cash_register_counts; only ever holds CashRegisterDefaults.FLOAT_DENOMINATIONS.
     cash_register_float = models.JSONField(default=dict, blank=True)
+    # Optional daily operational memo (weather, local event, special notice).
+    note = models.TextField(blank=True, default='')
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
     )

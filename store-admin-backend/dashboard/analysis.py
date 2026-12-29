@@ -26,9 +26,14 @@ from datetime import date as date_cls
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
+from django.db.models import Sum
+
+from common.accounting import EXPENSE_CATEGORY_JA, EXPENSE_CATEGORY_ZH, TAX_RATE_0, TAX_RATE_8, TAX_RATE_10
 from dailyreports.models import DailyReport, DailyReportHistory
 from paymentmethods.models import PaymentMethodDef
 from purchasing.models import PurchaseRecord
+
+from .models import MonthlyExpense
 
 # ---- Centralized, retunable thresholds -------------------------------------
 
@@ -86,6 +91,133 @@ def _expense_total(reports):
     return total
 
 
+def _expense_by_category(reports, fixed_expenses):
+    """Sums daily-report expenses and monthly fixed expenses by category."""
+    daily_totals = defaultdict(Decimal)
+    fixed_totals = defaultdict(Decimal)
+    for report in reports:
+        for expense in report.expenses or []:
+            amt = _d(expense.get('amount'))
+            if amt:
+                cat = expense.get('category') or 'other'
+                daily_totals[cat] += amt
+    for fe in fixed_expenses:
+        amt = _d(fe.amount)
+        if amt:
+            fixed_totals[fe.category or 'other'] += amt
+    all_cats = set(daily_totals.keys()) | set(fixed_totals.keys())
+    rows = []
+    for cat in all_cats:
+        d_amt = daily_totals.get(cat, Decimal('0'))
+        f_amt = fixed_totals.get(cat, Decimal('0'))
+        rows.append({
+            'category': cat,
+            'nameJa': EXPENSE_CATEGORY_JA.get(cat, cat),
+            'nameZh': EXPENSE_CATEGORY_ZH.get(cat, cat),
+            'dailyAmount': str(d_amt),
+            'fixedAmount': str(f_amt),
+            'totalAmount': str(d_amt + f_amt),
+        })
+    rows.sort(key=lambda r: Decimal(r['totalAmount']), reverse=True)
+    return rows
+
+
+def _tax_breakdown(reports, purchases, fixed_expenses):
+    """Summarizes outgoing spending (purchasing, daily expenses, fixed expenses)
+    by Japanese consumption tax rate (10% / 8% / 0% / unspecified). Blank or
+    missing tax rates are grouped into `unspecified` rather than guessed."""
+    valid = (TAX_RATE_10, TAX_RATE_8, TAX_RATE_0)
+    buckets = {
+        TAX_RATE_10: {'purchasing': Decimal('0'), 'expenses': Decimal('0'), 'fixedExpenses': Decimal('0')},
+        TAX_RATE_8: {'purchasing': Decimal('0'), 'expenses': Decimal('0'), 'fixedExpenses': Decimal('0')},
+        TAX_RATE_0: {'purchasing': Decimal('0'), 'expenses': Decimal('0'), 'fixedExpenses': Decimal('0')},
+        'unspecified': {'purchasing': Decimal('0'), 'expenses': Decimal('0'), 'fixedExpenses': Decimal('0')},
+    }
+    has_unspecified = False
+    for p in purchases:
+        rate = p.tax_rate if p.tax_rate in valid else 'unspecified'
+        if rate == 'unspecified':
+            has_unspecified = True
+        buckets[rate]['purchasing'] += _d(p.amount)
+    for report in reports:
+        for expense in report.expenses or []:
+            amt = _d(expense.get('amount'))
+            if not amt:
+                continue
+            raw_rate = str(expense.get('taxRate') or '').strip()
+            rate = raw_rate if raw_rate in valid else 'unspecified'
+            if rate == 'unspecified':
+                has_unspecified = True
+            buckets[rate]['expenses'] += amt
+    for fe in fixed_expenses:
+        rate = fe.tax_rate if fe.tax_rate in valid else 'unspecified'
+        if rate == 'unspecified':
+            has_unspecified = True
+        buckets[rate]['fixedExpenses'] += _d(fe.amount)
+    keys = [TAX_RATE_10, TAX_RATE_8, TAX_RATE_0]
+    if has_unspecified:
+        keys.append('unspecified')
+    return [
+        {
+            'taxRate': rate,
+            'purchasing': str(buckets[rate]['purchasing']),
+            'expenses': str(buckets[rate]['expenses']),
+            'fixedExpenses': str(buckets[rate]['fixedExpenses']),
+            'total': str(buckets[rate]['purchasing'] + buckets[rate]['expenses'] + buckets[rate]['fixedExpenses']),
+        }
+        for rate in keys
+    ]
+
+
+def _wages_total(branch_ids, start_month, end_month):
+    """Confirmed/locked payroll totals from the wages module for optional P&L view."""
+    try:
+        from wages.models import WageEmployeeResult, WageMonthlyClosing
+    except Exception:
+        return Decimal('0')
+    total = (
+        WageEmployeeResult.objects
+        .filter(
+            closing__branch_id__in=branch_ids,
+            closing__month__gte=start_month,
+            closing__month__lte=end_month,
+            closing__status__in=(WageMonthlyClosing.Status.CONFIRMED, WageMonthlyClosing.Status.LOCKED),
+        )
+        .aggregate(total=Sum('estimated_total'))['total']
+    )
+    return _d(total)
+
+
+def _payment_breakdown_rows_and_fees(payment_breakdown):
+    """Builds paymentMethodBreakdown rows enriched with feeRate and estimatedFee,
+    plus total estimated cashless commission in whole yen."""
+    methods = {
+        str(m.id): m
+        for m in PaymentMethodDef.objects.filter(id__in=payment_breakdown.keys())
+    }
+    rows = []
+    total_fee = Decimal('0')
+    names = {}
+    for mid, amount in payment_breakdown.items():
+        method = methods.get(str(mid))
+        fee_rate = _d(method.fee_rate) if (method and not method.protected) else Decimal('0')
+        if method:
+            names[str(mid)] = method.custom_name or method.code
+        est_fee = (
+            (amount * fee_rate / Decimal('100')).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+            if amount > 0 and fee_rate > 0
+            else Decimal('0')
+        )
+        total_fee += est_fee
+        rows.append({
+            'paymentMethodId': mid,
+            'amount': str(amount),
+            'feeRate': str(fee_rate),
+            'estimatedFee': str(est_fee),
+        })
+    return rows, total_fee, names
+
+
 def _weekday_averages(reports_by_date):
     buckets = defaultdict(list)
     for d, revenue in reports_by_date.items():
@@ -96,7 +228,10 @@ def _weekday_averages(reports_by_date):
     }
 
 
-def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, locale='zh'):
+def build_monthly_analysis(
+    *, branch_ids, year, month, is_admin_all_branches, locale='zh',
+    include_wages_total=True, include_tax=True,
+):
     """branch_ids: list of Branch ids to include (a single id for a scoped
     view, or every branch's id for admin's all-branches view)."""
     month_start, month_end = month_bounds(year, month)
@@ -126,8 +261,16 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
 
     expense_total = _expense_total(reports)
 
-    # Payroll is deliberately NOT part of this figure — it lives only in the
-    # dedicated 工资 feature (removed here at the user's request).
+    fixed_expenses = list(MonthlyExpense.objects.filter(branch_id__in=branch_ids, month=month_start))
+    prev_fixed_total = _d(
+        MonthlyExpense.objects.filter(branch_id__in=branch_ids, month=prev_start).aggregate(s=Sum('amount'))['s'],
+    )
+    fixed_expense_total = sum((_d(fe.amount) for fe in fixed_expenses), Decimal('0'))
+    wages_total = _wages_total(branch_ids, month_start, month_start)
+
+    # Payroll is deliberately NOT part of `tentativeOperatingGap` — it stays
+    # strictly revenue - purchasing - daily expenses. The new P&L fields below
+    # layer fixed expenses, estimated cashless fees, and optional wages on top.
     tentative_operating_gap = revenue - purchasing_total - expense_total
 
     reports_by_date, customers_by_date = _totals_by_date(reports)
@@ -153,10 +296,12 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
     ]
 
     payment_breakdown = _payment_method_breakdown(reports)
+    payment_rows, estimated_payment_fees, payment_method_names = _payment_breakdown_rows_and_fees(payment_breakdown)
+    purchases_list = list(purchases_qs.select_related('supplier'))
 
     supplier_totals = defaultdict(Decimal)
     supplier_names = {}
-    for p in purchases_qs.select_related('supplier'):
+    for p in purchases_list:
         supplier_totals[p.supplier_id] += _d(p.amount)
         supplier_names[p.supplier_id] = p.supplier.name
     supplier_ranking = sorted(
@@ -166,6 +311,13 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
         ),
         key=lambda row: Decimal(row['amount']), reverse=True,
     )
+
+    expense_by_category = _expense_by_category(reports, fixed_expenses)
+    tax_breakdown = _tax_breakdown(reports, purchases_list, fixed_expenses)
+    estimated_profit_excl_wages = (
+        revenue - purchasing_total - expense_total - fixed_expense_total - estimated_payment_fees
+    )
+    estimated_profit_incl_wages = estimated_profit_excl_wages - wages_total
 
     weekday_avg = _weekday_averages(reports_by_date)
     weekday_rows = [
@@ -209,24 +361,28 @@ def build_monthly_analysis(*, branch_ids, year, month, is_admin_all_branches, lo
         'purchasing': str(purchasing_total), 'previousPurchasing': str(prev_purchasing_total),
         'purchasingDeltaPct': _pct_delta(purchasing_total, prev_purchasing_total),
         'expenses': str(expense_total),
+        'fixedExpenses': str(fixed_expense_total),
+        'previousFixedExpenses': str(prev_fixed_total),
+        'fixedExpensesDeltaPct': _pct_delta(fixed_expense_total, prev_fixed_total),
+        'estimatedPaymentFees': str(estimated_payment_fees),
+        'estimatedOperatingProfitExclWages': str(estimated_profit_excl_wages),
         'tentativeOperatingGap': str(tentative_operating_gap),
         'daysWithReports': days_with_reports,
         'dailyAverageRevenue': str(daily_average_revenue),
         'highestRevenueDay': {'date': highest_day[0].isoformat(), 'revenue': str(highest_day[1])} if highest_day else None,
         'lowestRevenueDay': {'date': lowest_day[0].isoformat(), 'revenue': str(lowest_day[1])} if lowest_day else None,
         'dailyTrend': daily_trend,
-        'paymentMethodBreakdown': [
-            {'paymentMethodId': mid, 'amount': str(amount)} for mid, amount in payment_breakdown.items()
-        ],
+        'paymentMethodBreakdown': payment_rows,
         'supplierRanking': supplier_ranking,
+        'expenseByCategory': expense_by_category,
+        'taxBreakdown': tax_breakdown if include_tax else [],
         'weekdayAverages': weekday_rows,
         'branchComparison': branch_comparison,
         'dailyDetail': daily_detail,
     }
-    payment_method_names = {
-        str(m.id): (m.custom_name or m.code)
-        for m in PaymentMethodDef.objects.filter(id__in=payment_breakdown.keys())
-    }
+    if include_wages_total:
+        result['wagesTotal'] = str(wages_total)
+        result['estimatedOperatingProfitInclWages'] = str(estimated_profit_incl_wages)
     result['insights'] = build_insights(
         result, reports_by_date, customers_by_date, branch_comparison, payment_breakdown, supplier_ranking,
         history_counts, revenue, purchasing_total, payment_method_names,
@@ -262,7 +418,10 @@ def round_avg(revenue, customers):
     return (revenue / customers).quantize(Decimal('1'))
 
 
-def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh'):
+def build_yearly_analysis(
+    *, branch_ids, year, is_admin_all_branches, locale='zh',
+    include_wages_total=True, include_tax=True,
+):
     """Same shape and terminology guardrails as build_monthly_analysis, just
     aggregated over a calendar year instead of a calendar month. Field names
     are kept identical to the monthly result wherever the concept carries
@@ -299,6 +458,15 @@ def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh
     prev_purchasing_total = sum((_d(p.amount) for p in prev_purchases_qs), Decimal('0'))
 
     expense_total = _expense_total(reports)
+    fixed_expenses = list(
+        MonthlyExpense.objects.filter(branch_id__in=branch_ids, month__gte=year_start, month__lte=year_end),
+    )
+    prev_fixed_total = _d(
+        MonthlyExpense.objects.filter(branch_id__in=branch_ids, month__gte=prev_start, month__lte=prev_end)
+        .aggregate(s=Sum('amount'))['s'],
+    )
+    fixed_expense_total = sum((_d(fe.amount) for fe in fixed_expenses), Decimal('0'))
+    wages_total = _wages_total(branch_ids, year_start, date_cls(year, 12, 1))
     tentative_operating_gap = revenue - purchasing_total - expense_total
 
     reports_by_date, _ = _totals_by_date(reports)
@@ -333,10 +501,12 @@ def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh
     ]
 
     payment_breakdown = _payment_method_breakdown(reports)
+    payment_rows, estimated_payment_fees, payment_method_names = _payment_breakdown_rows_and_fees(payment_breakdown)
+    purchases_list = list(purchases_qs.select_related('supplier'))
 
     supplier_totals = defaultdict(Decimal)
     supplier_names = {}
-    for p in purchases_qs.select_related('supplier'):
+    for p in purchases_list:
         supplier_totals[p.supplier_id] += _d(p.amount)
         supplier_names[p.supplier_id] = p.supplier.name
     supplier_ranking = sorted(
@@ -346,6 +516,13 @@ def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh
         ),
         key=lambda row: Decimal(row['amount']), reverse=True,
     )
+
+    expense_by_category = _expense_by_category(reports, fixed_expenses)
+    tax_breakdown = _tax_breakdown(reports, purchases_list, fixed_expenses)
+    estimated_profit_excl_wages = (
+        revenue - purchasing_total - expense_total - fixed_expense_total - estimated_payment_fees
+    )
+    estimated_profit_incl_wages = estimated_profit_excl_wages - wages_total
 
     monthly_detail = [
         {
@@ -370,23 +547,27 @@ def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh
         'purchasing': str(purchasing_total), 'previousPurchasing': str(prev_purchasing_total),
         'purchasingDeltaPct': _pct_delta(purchasing_total, prev_purchasing_total),
         'expenses': str(expense_total),
+        'fixedExpenses': str(fixed_expense_total),
+        'previousFixedExpenses': str(prev_fixed_total),
+        'fixedExpensesDeltaPct': _pct_delta(fixed_expense_total, prev_fixed_total),
+        'estimatedPaymentFees': str(estimated_payment_fees),
+        'estimatedOperatingProfitExclWages': str(estimated_profit_excl_wages),
         'tentativeOperatingGap': str(tentative_operating_gap),
         'daysWithReports': days_with_reports,
         'dailyAverageRevenue': str(daily_average_revenue),
         'highestRevenueDay': {'date': highest_day[0].isoformat(), 'revenue': str(highest_day[1])} if highest_day else None,
         'lowestRevenueDay': {'date': lowest_day[0].isoformat(), 'revenue': str(lowest_day[1])} if lowest_day else None,
         'monthlyTrend': monthly_trend,
-        'paymentMethodBreakdown': [
-            {'paymentMethodId': mid, 'amount': str(amount)} for mid, amount in payment_breakdown.items()
-        ],
+        'paymentMethodBreakdown': payment_rows,
         'supplierRanking': supplier_ranking,
+        'expenseByCategory': expense_by_category,
+        'taxBreakdown': tax_breakdown if include_tax else [],
         'branchComparison': branch_comparison,
         'monthlyDetail': monthly_detail,
     }
-    payment_method_names = {
-        str(m.id): (m.custom_name or m.code)
-        for m in PaymentMethodDef.objects.filter(id__in=payment_breakdown.keys())
-    }
+    if include_wages_total:
+        result['wagesTotal'] = str(wages_total)
+        result['estimatedOperatingProfitInclWages'] = str(estimated_profit_incl_wages)
     result['insights'] = build_yearly_insights(
         result, branch_comparison, payment_breakdown, supplier_ranking, revenue, purchasing_total,
         payment_method_names,
@@ -397,24 +578,24 @@ def build_yearly_analysis(*, branch_ids, year, is_admin_all_branches, locale='zh
 def _branch_comparison(branch_ids, month_start, month_end, prev_start, prev_end, locale='zh'):
     from branches.models import Branch
 
+    cur_by_branch = {
+        row['branch_id']: _d(row['total'])
+        for row in DailyReport.objects.filter(
+            branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end,
+        ).values('branch_id').annotate(total=Sum('total_revenue'))
+    }
+    prev_by_branch = {
+        row['branch_id']: _d(row['total'])
+        for row in DailyReport.objects.filter(
+            branch_id__in=branch_ids, date__gte=prev_start, date__lte=prev_end,
+        ).values('branch_id').annotate(total=Sum('total_revenue'))
+    }
     rows = []
     for branch in Branch.objects.filter(id__in=branch_ids):
-        cur = sum(
-            (_d(r.total_revenue) for r in DailyReport.objects.filter(
-                branch=branch, date__gte=month_start, date__lte=month_end,
-            )), Decimal('0'),
-        )
-        prev = sum(
-            (_d(r.total_revenue) for r in DailyReport.objects.filter(
-                branch=branch, date__gte=prev_start, date__lte=prev_end,
-            )), Decimal('0'),
-        )
+        cur = cur_by_branch.get(branch.id, Decimal('0'))
+        prev = prev_by_branch.get(branch.id, Decimal('0'))
         rows.append({
             'branchId': branch.id,
-            # Human-readable name in the caller's language — insight
-            # messages below are plain baked strings (not structured data
-            # the frontend re-renders), so the branch name has to already
-            # be in the right language by the time it lands in one.
             'branchName': branch.name_ja if locale == 'ja' else branch.name_zh,
             'revenue': str(cur), 'previousRevenue': str(prev),
             'deltaPct': _pct_delta(cur, prev),

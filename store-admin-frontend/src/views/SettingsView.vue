@@ -7,6 +7,7 @@ import { ApiError, apiErrorText } from '@/api/http'
 import {
   fetchPaymentMethods,
   renamePaymentMethod,
+  updatePaymentMethodFeeRate,
   deletePaymentMethod,
   addPaymentMethod,
   reorderPaymentMethods,
@@ -32,6 +33,7 @@ import { useBranchStore } from '@/stores/branches'
 import { branchDisplayName } from '@/utils/format'
 import LangSwitch from '@/components/LangSwitch.vue'
 import ThemeSwitch from '@/components/ThemeSwitch.vue'
+import SettingsV2Panels from '@/components/SettingsV2Panels.vue'
 
 const { t, locale } = useI18n()
 const auth = useAuthStore()
@@ -247,6 +249,30 @@ async function handleRename(method: PaymentMethodDef) {
   }
 }
 
+async function handleEditFeeRate(method: PaymentMethodDef) {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      t('settings.paymentMethodFeePrompt', { name: paymentMethodLabel(method) }),
+      t('settings.paymentMethodFeeRate'),
+      {
+        inputValue: String(method.feeRate),
+        confirmButtonText: t('common.confirm'),
+        cancelButtonText: t('common.cancel'),
+        inputValidator: (v: string) => {
+          const n = Number(v.trim())
+          return v.trim() !== '' && Number.isFinite(n) && n >= 0 && n <= 100
+        },
+        inputErrorMessage: t('settings.paymentMethodFeeInvalid'),
+      },
+    )
+    await updatePaymentMethodFeeRate(method.id, Number(value.trim()))
+    ElMessage.success(t('common.savedSuccess'))
+    await loadPaymentMethods()
+  } catch (err) {
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  }
+}
+
 async function handleDelete(method: PaymentMethodDef) {
   try {
     await ElMessageBox.confirm(t('dailyReport.deletePaymentMethodConfirm', { name: paymentMethodLabel(method) }), t('common.confirm'), {
@@ -441,9 +467,10 @@ const accountRules = computed<FormRules>(() => ({
     : [],
 }))
 
-function accountBranchLabel(branchId: string | null) {
-  if (!branchId) return t('settings.accountRoleAdmin')
-  return branchDisplayName(branchStore.list.find((b) => b.id === branchId), locale.value, branchId)
+function accountBranchLabel(record: AccountRecord) {
+  if (record.role === 'accountant') return t('settings.accountRoleAccountant')
+  if (!record.branchId) return t('settings.accountRoleAdmin')
+  return branchDisplayName(branchStore.list.find((b) => b.id === record.branchId), locale.value, record.branchId)
 }
 
 function openCreateAccount() {
@@ -779,10 +806,15 @@ async function handleChangePassword() {
         <el-table-column :label="t('settings.displayName')" prop="displayName" min-width="120" />
         <el-table-column :label="t('settings.accountRole')" width="110">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.role === 'admin' ? 'warning' : row.role === 'staff' ? 'success' : 'info'" round>
+            <el-tag
+              size="small"
+              :type="row.role === 'admin' ? 'warning' : row.role === 'staff' ? 'success' : row.role === 'accountant' ? 'primary' : 'info'"
+              round
+            >
               {{
                 row.role === 'admin' ? t('settings.accountRoleAdmin')
                   : row.role === 'staff' ? t('settings.accountRoleStaff')
+                  : row.role === 'accountant' ? t('settings.accountRoleAccountant')
                   : t('settings.accountRoleBranch')
               }}
             </el-tag>
@@ -790,7 +822,7 @@ async function handleChangePassword() {
         </el-table-column>
         <el-table-column :label="t('settings.accountBranch')" min-width="140">
           <template #default="{ row }">
-            {{ accountBranchLabel(row.branchId) }}
+            {{ accountBranchLabel(row) }}
             <span v-if="row.role === 'staff'" class="staff-member-hint">（{{ staffMemberLabel(row.staffMemberId) }}）</span>
           </template>
         </el-table-column>
@@ -815,7 +847,9 @@ async function handleChangePassword() {
       </el-table>
     </div>
 
-    <div class="card">
+    <SettingsV2Panels v-if="isAdmin" />
+
+    <div v-if="!auth.isAccountant" class="card">
       <div class="page-header">
         <div>
           <h3>{{ t('settings.paymentMethodSection') }}</h3>
@@ -846,6 +880,16 @@ async function handleChangePassword() {
           <span class="method-label">
             <span class="method-name">{{ paymentMethodLabel(method) }}</span>
             <span v-if="method.protected" class="protected-badge">{{ t('settings.paymentMethodProtected') }}</span>
+            <el-tag
+              v-else-if="method.feeRate > 0"
+              size="small"
+              type="info"
+              round
+              style="cursor: pointer"
+              @click="handleEditFeeRate(method)"
+            >
+              {{ t('settings.paymentMethodFeeBadge', { rate: method.feeRate }) }}
+            </el-tag>
           </span>
           <span class="move-buttons">
             <el-button
@@ -863,6 +907,9 @@ async function handleChangePassword() {
           </span>
           <span class="method-actions">
             <template v-if="!method.protected">
+              <el-button size="small" text @click="handleEditFeeRate(method)">
+                {{ t('settings.paymentMethodFeeRate') }}
+              </el-button>
               <el-button circle text :icon="EditPen" size="small" @click="handleRename(method)" />
               <el-button circle text :icon="Delete" size="small" @click="handleDelete(method)" />
             </template>
@@ -930,6 +977,7 @@ async function handleChangePassword() {
           <el-radio-group v-model="accountForm.role" :disabled="!!accountEditingId">
             <el-radio-button value="branch">{{ t('settings.accountRoleBranch') }}</el-radio-button>
             <el-radio-button value="staff">{{ t('settings.accountRoleStaff') }}</el-radio-button>
+            <el-radio-button value="accountant">{{ t('settings.accountRoleAccountant') }}</el-radio-button>
             <el-radio-button value="admin">{{ t('settings.accountRoleAdmin') }}</el-radio-button>
           </el-radio-group>
         </el-form-item>

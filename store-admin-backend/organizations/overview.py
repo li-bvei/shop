@@ -13,7 +13,7 @@ from common.features import FEATURE_REGISTRY, enabled_features_for_org
 from dailyreports.models import DailyReport
 from purchasing.models import PurchaseRecord
 
-from .models import Organization
+from .models import Organization, RegistrationRequest
 
 
 def _month_range(today):
@@ -125,6 +125,9 @@ def build_platform_overview(today=None):
             'month_customers': tot_cust,
             'month_purchasing': str(tot_pur),
             'loyalty_customers': sum(customers_by_org.values()),
+            'pending_registrations': RegistrationRequest.objects.filter(
+                status=RegistrationRequest.Status.PENDING,
+            ).count(),
         },
         'organizations': org_rows,
     }

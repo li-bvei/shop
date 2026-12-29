@@ -16,7 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from branches.models import Branch
-from common.permissions import BranchScopedQuerysetMixin
+from common.permissions import BranchScopedQuerysetMixin, EnforceReadOnlyRolesAndSubscription
 
 from .models import (
     Campaign, CheckinMilestone, CheckInRecord, Customer, LotteryDraw, Milestone, Prize,
@@ -720,7 +720,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
     only for the `lookup` action; everything else is admin/branch, and
     `points_adjust` / `destroy` are admin-only."""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     serializer_class = CustomerSerializer
     filter_backends = [DjangoFilterBackend]
     filterset_class = CustomerFilter
@@ -837,7 +837,7 @@ class SpendVerificationViewSet(viewsets.ModelViewSet):
     `void` reverses points and is admin-only. Append-only: update/destroy
     are not routed."""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     serializer_class = SpendVerificationSerializer
     filter_backends = [DjangoFilterBackend]
     filterset_class = SpendVerificationFilter
@@ -1136,7 +1136,7 @@ class VoucherViewSet(viewsets.ReadOnlyModelViewSet):
     admin can also list. A top-prize voucher (`requires_manual_approval`)
     can only be redeemed by a branch/admin account."""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     serializer_class = VoucherSerializer
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['status', 'source', 'campaign']

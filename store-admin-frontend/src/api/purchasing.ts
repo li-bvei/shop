@@ -1,12 +1,16 @@
 import { http } from './http'
+import type { TaxRate } from '@/utils/accounting'
 
 export type PriceDirection = 'up' | 'down' | 'same' | null
+export type PurchaseRecordType = 'purchase' | 'return'
 
 export interface PurchaseRecord {
   id: string
   date: string
   branchId: string
   supplierId: string
+  recordType: PurchaseRecordType
+  taxRate: TaxRate
   itemName: string
   quantity: number
   unitPrice: number
@@ -30,6 +34,8 @@ interface PurchaseDto {
   date: string
   branch: string
   supplier: number
+  record_type?: PurchaseRecordType
+  tax_rate?: TaxRate
   item_name: string
   quantity: string | number
   unit_price: string | number
@@ -51,6 +57,8 @@ function fromDto(dto: PurchaseDto): PurchaseRecord {
     date: dto.date,
     branchId: dto.branch,
     supplierId: String(dto.supplier),
+    recordType: dto.record_type ?? 'purchase',
+    taxRate: (dto.tax_rate ?? '') as TaxRate,
     itemName: dto.item_name,
     quantity: Number(dto.quantity),
     unitPrice: Number(dto.unit_price),
@@ -69,9 +77,12 @@ function fromDto(dto: PurchaseDto): PurchaseRecord {
 
 type PurchaseWrite = Omit<
   PurchaseRecord,
-  'id' | 'amount' | 'priceDirection' | 'priorMonthAvgUnitPrice' | 'priceDeltaAmount' | 'priceDeltaPercent' |
+  'id' | 'amount' | 'recordType' | 'taxRate' | 'priceDirection' | 'priorMonthAvgUnitPrice' | 'priceDeltaAmount' | 'priceDeltaPercent' |
   'priorPurchaseUnitPrice' | 'priorPurchaseDirection' | 'priorPurchaseDeltaAmount' | 'priorPurchaseDeltaPercent'
->
+> & {
+  recordType?: PurchaseRecordType
+  taxRate?: TaxRate
+}
 
 function toDto(payload: PurchaseWrite) {
   return {
@@ -80,6 +91,8 @@ function toDto(payload: PurchaseWrite) {
     // in server-side; admins must include it, same as before.
     ...(payload.branchId ? { branch: payload.branchId } : {}),
     supplier: Number(payload.supplierId),
+    ...(payload.recordType ? { record_type: payload.recordType } : {}),
+    ...(payload.taxRate !== undefined ? { tax_rate: payload.taxRate } : {}),
     item_name: payload.itemName,
     quantity: payload.quantity,
     unit_price: payload.unitPrice,

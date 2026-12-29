@@ -4,10 +4,14 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import type { EChartsOption } from 'echarts'
 import type ExcelJS from 'exceljs'
-import { Download, Printer } from '@element-plus/icons-vue'
+import { Download, Printer, Wallet, Document, Lock } from '@element-plus/icons-vue'
 import { fetchMonthlyAnalysis, type Insight, type MonthlyAnalysis } from '@/api/monthlyAnalysis'
 import { fetchYearlyAnalysis, type YearlyAnalysis } from '@/api/yearlyAnalysis'
+import { fetchOrganization, type OrganizationInfo } from '@/api/accounts'
 import { fetchPaymentMethods } from '@/api/masterData'
+import { fetchMonthlyClosing } from '@/api/v2'
+import MonthlyExpensesDrawer from '@/components/MonthlyExpensesDrawer.vue'
+import AccountingExportDialog from '@/components/AccountingExportDialog.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import {
@@ -31,12 +35,17 @@ const auth = useAuthStore()
 const branchStore = useBranchStore()
 const chartTheme = useChartTheme()
 const isMobile = useIsMobile()
-const isAdmin = computed(() => auth.role === 'admin')
+const isAdmin = computed(() => auth.role === 'admin' || auth.role === 'accountant')
 
 const viewMode = ref<'month' | 'year'>('month')
 const selectedMonth = ref(todayJst().slice(0, 7))
 const selectedYear = ref(todayJst().slice(0, 4))
 const selectedBranchId = ref(auth.branchId ?? '')
+const fixedExpensesOpen = ref(false)
+const accountingExportOpen = ref(false)
+const monthClosed = ref(false)
+const includeWagesInPnl = ref(false)
+const orgInfo = ref<OrganizationInfo | null>(null)
 const { loading, run } = useDelayedLoading()
 const monthlyAnalysis = ref<MonthlyAnalysis | null>(null)
 const yearlyAnalysis = ref<YearlyAnalysis | null>(null)
@@ -75,10 +84,15 @@ async function load() {
   await run(async () => {
     const branchId = isAdmin.value ? (selectedBranchId.value || undefined) : (auth.branchId ?? undefined)
     if (viewMode.value === 'month') {
-      const result = await fetchMonthlyAnalysis(selectedMonth.value, branchId)
+      const [result, cl] = await Promise.all([
+        fetchMonthlyAnalysis(selectedMonth.value, branchId),
+        fetchMonthlyClosing(selectedMonth.value, branchId).catch(() => null),
+      ])
       if (seq !== loadSeq) return
       monthlyAnalysis.value = result
+      monthClosed.value = !!cl?.allClosed
     } else {
+      monthClosed.value = false
       const result = await fetchYearlyAnalysis(selectedYear.value, branchId)
       if (seq !== loadSeq) return
       yearlyAnalysis.value = result
@@ -89,6 +103,7 @@ async function load() {
 
 onMounted(async () => {
   await branchStore.ensureLoaded()
+  orgInfo.value = await fetchOrganization().catch(() => null)
   await load()
 })
 watch([viewMode, selectedMonth, selectedYear, selectedBranchId], load)
@@ -207,10 +222,48 @@ const paymentMethodRows = computed(() => {
       id: r.paymentMethodId,
       name: paymentMethodLabel(r.paymentMethodId),
       amount: r.amount,
+      feeRate: r.feeRate,
+      estimatedFee: r.estimatedFee,
       pct: total > 0 ? (r.amount / total) * 100 : 0,
     }))
     .sort((a, b) => b.amount - a.amount)
 })
+
+const showWagesTotal = computed(() => (
+  auth.hasFeature('wages')
+  && auth.hasFeature('wages_total')
+  && analysis.value?.wagesTotal != null
+  && analysis.value?.estimatedOperatingProfitInclWages != null
+))
+
+const effectiveIncludeWages = computed(() => showWagesTotal.value && includeWagesInPnl.value)
+
+const pnlSummary = computed(() => {
+  const a = analysis.value
+  if (!a) return null
+  const profit = effectiveIncludeWages.value && a.estimatedOperatingProfitInclWages != null
+    ? a.estimatedOperatingProfitInclWages
+    : a.estimatedOperatingProfitExclWages
+  const purchasingRatio = a.revenue > 0 ? (a.purchasing / a.revenue) * 100 : null
+  const profitMargin = a.revenue > 0 ? (profit / a.revenue) * 100 : null
+  return {
+    revenue: a.revenue,
+    purchasing: a.purchasing,
+    purchasingRatio,
+    expenses: a.expenses,
+    fixedExpenses: a.fixedExpenses,
+    estimatedPaymentFees: a.estimatedPaymentFees,
+    wagesTotal: a.wagesTotal ?? 0,
+    profit,
+    profitMargin,
+  }
+})
+
+const nonZeroTaxRows = computed(() => (
+  auth.hasFeature('tax')
+    ? (analysis.value?.taxBreakdown ?? []).filter((r) => r.total !== 0)
+    : []
+))
 
 const paymentMethodOption = computed<EChartsOption>(() => {
   const theme = chartTheme.value
@@ -322,7 +375,19 @@ function buildReportDocument(a: MonthlyAnalysis | YearlyAnalysis): AnalysisRepor
       { label: t('monthlyAnalysis.avgSpend'), cell: { kind: 'currency', value: a.avgSpend } },
       { label: t('monthlyAnalysis.purchasing'), cell: { kind: 'currency', value: a.purchasing } },
       { label: t('monthlyAnalysis.expenses'), cell: { kind: 'currency', value: a.expenses } },
-      { label: t('monthlyAnalysis.tentativeOperatingGap'), cell: { kind: 'currency', value: a.tentativeOperatingGap } },
+      { label: t('monthlyAnalysis.fixedExpenses'), cell: { kind: 'currency', value: a.fixedExpenses } },
+      ...(a.estimatedPaymentFees > 0
+        ? [{ label: t('monthlyAnalysis.estimatedPaymentFees'), cell: { kind: 'currency', value: a.estimatedPaymentFees } as AnalysisReportCell }]
+        : []),
+      {
+        label: t(effectiveIncludeWages.value ? 'monthlyAnalysis.estimatedProfitInclWages' : 'monthlyAnalysis.estimatedProfitExclWages'),
+        cell: {
+          kind: 'currency',
+          value: effectiveIncludeWages.value && a.estimatedOperatingProfitInclWages != null
+            ? a.estimatedOperatingProfitInclWages
+            : a.estimatedOperatingProfitExclWages,
+        },
+      },
       { label: t('monthlyAnalysis.daysWithReports'), cell: { kind: 'count', value: a.daysWithReports } },
       { label: t('monthlyAnalysis.dailyAverageRevenue'), cell: { kind: 'currency', value: a.dailyAverageRevenue } },
     ],
@@ -347,6 +412,20 @@ function buildReportDocument(a: MonthlyAnalysis | YearlyAnalysis): AnalysisRepor
       { kind: 'table', title: detail.title, columns: detail.columns, rows: detail.rows },
     ],
     emptyText: t('monthlyAnalysis.noData'),
+    issuer: {
+      orgName: orgInfo.value ? (locale.value === 'ja' ? orgInfo.value.nameJa : orgInfo.value.nameZh) : '',
+      branchName: isAdmin.value && !selectedBranchId.value
+        ? t('monthlyAnalysis.allBranches')
+        : branchName(isAdmin.value ? selectedBranchId.value : (auth.branchId ?? '')),
+      postalCode: orgInfo.value?.postalCode,
+      address: orgInfo.value?.address,
+      phone: orgInfo.value?.phone,
+      invoiceNumber: auth.hasFeature('tax') ? orgInfo.value?.invoiceNumber : undefined,
+      representative: orgInfo.value?.representative || auth.displayName || auth.account,
+      printedAt: todayJst(),
+      englishSubtitle: viewMode.value === 'month' ? 'MONTHLY BUSINESS REPORT' : 'YEARLY BUSINESS REPORT',
+      periodText: periodLabel.value,
+    },
   }
 }
 
@@ -535,6 +614,17 @@ async function handlePrint() {
           <el-option v-for="b in branchStore.list" :key="b.id" :value="b.id" :label="branchDisplayName(b, locale)" />
         </el-select>
         <span v-else class="branch-badge">{{ branchName(auth.branchId ?? '') }}</span>
+        <el-tag
+          v-if="viewMode === 'month' && monthClosed"
+          size="small"
+          type="success"
+          round
+          style="cursor: pointer"
+          @click="accountingExportOpen = true"
+        >
+          <el-icon style="vertical-align: -2px; margin-right: 3px"><Lock /></el-icon>
+          {{ t('monthlyClosing.statusClosed') }}
+        </el-tag>
       </div>
       <!-- Print / Excel / PDF are one group of equal-weight export actions,
            in the same order and with the same icons and labels as the daily
@@ -543,6 +633,20 @@ async function handlePrint() {
            keeps a 44px tap target and its own label never has to share a
            line with a neighbour, which is what used to squash them. -->
       <div class="filter-actions no-print" :class="{ 'is-mobile': isMobile }">
+        <el-button
+          v-if="viewMode === 'month' && !auth.isReadOnly"
+          :icon="Wallet"
+          @click="fixedExpensesOpen = true"
+        >
+          {{ t('monthlyExpenses.manageBtn') }}
+        </el-button>
+        <el-button
+          v-if="viewMode === 'month'"
+          :icon="Document"
+          @click="accountingExportOpen = true"
+        >
+          {{ t('accountingExport.openBtn') }}
+        </el-button>
         <el-button :icon="Printer" :loading="printing" @click="handlePrint">
           {{ t(isMobile ? 'common.printShort' : 'common.print') }}
         </el-button>
@@ -578,6 +682,95 @@ async function handlePrint() {
       </div>
       <p class="gap-hint">{{ t('monthlyAnalysis.tentativeOperatingGapHint') }}</p>
 
+      <div v-if="pnlSummary" class="card pnl-card">
+        <div class="pnl-head">
+          <div>
+            <h3>{{ t('monthlyAnalysis.pnlTitle') }}</h3>
+            <p class="pnl-sub">{{ t(showWagesTotal ? 'monthlyAnalysis.pnlSubtitle' : 'monthlyAnalysis.pnlSubtitleNoWages') }}</p>
+          </div>
+          <div class="pnl-controls no-print">
+            <el-switch
+              v-if="showWagesTotal"
+              v-model="includeWagesInPnl"
+              :active-text="t('monthlyAnalysis.includeWagesToggle')"
+            />
+            <el-button v-if="viewMode === 'month' && !auth.isReadOnly" size="small" plain :icon="Wallet" @click="fixedExpensesOpen = true">
+              {{ t('monthlyExpenses.manageBtn') }}
+            </el-button>
+          </div>
+        </div>
+        <div class="pnl-rows">
+          <div class="pnl-row">
+            <span>{{ t('monthlyAnalysis.revenue') }}</span>
+            <strong class="mono">{{ formatCurrency(pnlSummary.revenue) }}</strong>
+          </div>
+          <div class="pnl-row minus">
+            <span>
+              − {{ t('monthlyAnalysis.purchasing') }}
+              <span v-if="pnlSummary.purchasingRatio !== null" class="pnl-ratio">
+                （{{ t('monthlyAnalysis.purchasingRatio', { pct: pnlSummary.purchasingRatio.toFixed(1) }) }}）
+              </span>
+            </span>
+            <span class="mono">{{ formatCurrency(pnlSummary.purchasing) }}</span>
+          </div>
+          <div class="pnl-row minus">
+            <span>− {{ t('monthlyAnalysis.expenses') }}</span>
+            <span class="mono">{{ formatCurrency(pnlSummary.expenses) }}</span>
+          </div>
+          <div class="pnl-row minus">
+            <span>− {{ t('monthlyAnalysis.fixedExpenses') }}</span>
+            <span class="mono">{{ formatCurrency(pnlSummary.fixedExpenses) }}</span>
+          </div>
+          <div v-if="pnlSummary.estimatedPaymentFees > 0" class="pnl-row minus">
+            <span>− {{ t('monthlyAnalysis.estimatedPaymentFees') }}</span>
+            <span class="mono">{{ formatCurrency(pnlSummary.estimatedPaymentFees) }}</span>
+          </div>
+          <div v-if="effectiveIncludeWages" class="pnl-row minus">
+            <span>− {{ t('monthlyAnalysis.wagesConfirmed') }}</span>
+            <span class="mono">{{ formatCurrency(pnlSummary.wagesTotal) }}</span>
+          </div>
+          <div class="pnl-row total" :class="pnlSummary.profit >= 0 ? 'is-pos' : 'is-neg'">
+            <span>
+              {{ t(effectiveIncludeWages ? 'monthlyAnalysis.estimatedProfitInclWages' : 'monthlyAnalysis.estimatedProfitExclWages') }}
+              <span v-if="pnlSummary.profitMargin !== null" class="pnl-ratio">
+                （{{ pnlSummary.profitMargin.toFixed(1) }}%）
+              </span>
+            </span>
+            <strong class="mono">{{ formatCurrency(pnlSummary.profit) }}</strong>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="analysis.expenseByCategory.length || nonZeroTaxRows.length" class="grid-2col">
+        <div v-if="analysis.expenseByCategory.length" class="card chart-card">
+          <h3>{{ t('monthlyAnalysis.expenseByCategoryTitle') }}</h3>
+          <div class="supplier-list">
+            <div v-for="c in analysis.expenseByCategory" :key="c.category" class="supplier-row">
+              <span class="supplier-name">{{ locale === 'ja' ? c.nameJa : c.nameZh }}</span>
+              <span class="cat-split">
+                <span v-if="c.dailyAmount > 0" class="cat-chip">{{ t('monthlyAnalysis.catDaily') }} {{ formatCurrency(c.dailyAmount) }}</span>
+                <span v-if="c.fixedAmount > 0" class="cat-chip">{{ t('monthlyAnalysis.catFixed') }} {{ formatCurrency(c.fixedAmount) }}</span>
+              </span>
+              <span class="supplier-amount">{{ formatCurrency(c.totalAmount) }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-if="nonZeroTaxRows.length" class="card chart-card">
+          <h3>{{ t('monthlyAnalysis.taxSummaryTitle') }}</h3>
+          <div class="supplier-list">
+            <div v-for="tb in nonZeroTaxRows" :key="tb.taxRate" class="supplier-row">
+              <span class="supplier-name">{{ t(`accounting.taxRates.${tb.taxRate}`) }}</span>
+              <span class="cat-split">
+                <span v-if="tb.purchasing !== 0" class="cat-chip">{{ t('monthlyAnalysis.purchasing') }} {{ formatCurrency(tb.purchasing) }}</span>
+                <span v-if="tb.expenses !== 0" class="cat-chip">{{ t('monthlyAnalysis.expenses') }} {{ formatCurrency(tb.expenses) }}</span>
+                <span v-if="tb.fixedExpenses !== 0" class="cat-chip">{{ t('monthlyAnalysis.fixedExpenses') }} {{ formatCurrency(tb.fixedExpenses) }}</span>
+              </span>
+              <span class="supplier-amount">{{ formatCurrency(tb.total) }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="grid-2col">
         <div class="card chart-card">
           <h3>{{ viewMode === 'month' ? t('monthlyAnalysis.dailyTrendChart') : t('monthlyAnalysis.monthlyTrendChart') }}</h3>
@@ -588,7 +781,12 @@ async function handlePrint() {
           <v-chart class="chart" :option="paymentMethodOption" autoresize />
           <div class="payment-method-list">
             <div v-for="row in paymentMethodRows" :key="row.id" class="payment-method-row">
-              <span class="payment-method-name">{{ row.name }}</span>
+              <span class="payment-method-name">
+                {{ row.name }}
+                <span v-if="row.estimatedFee > 0" class="fee-hint">
+                  （{{ t('monthlyAnalysis.feeEstimateShort', { rate: row.feeRate, amount: formatCurrency(row.estimatedFee) }) }}）
+                </span>
+              </span>
               <span class="payment-method-amount">{{ formatCurrency(row.amount) }}</span>
               <span class="payment-method-pct">{{ row.pct.toFixed(1) }}%</span>
             </div>
@@ -684,6 +882,19 @@ async function handlePrint() {
       </div>
     </template>
 
+    <MonthlyExpensesDrawer
+      v-model="fixedExpensesOpen"
+      :month="selectedMonth"
+      :branch-id="isAdmin ? selectedBranchId : (auth.branchId ?? '')"
+      @changed="load"
+    />
+
+    <AccountingExportDialog
+      v-model="accountingExportOpen"
+      :month="selectedMonth"
+      :branch-id="isAdmin ? selectedBranchId : (auth.branchId ?? '')"
+      @closing-changed="(v) => (monthClosed = v)"
+    />
   </div>
 </template>
 
@@ -886,16 +1097,17 @@ async function handlePrint() {
 .payment-method-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   font-size: 13px;
 }
 
 .payment-method-name {
-  flex: 1;
+  flex: 1 1 140px;
+  min-width: 0;
   color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .payment-method-amount {
@@ -918,6 +1130,8 @@ async function handlePrint() {
 .supplier-row {
   display: flex;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   font-size: 13px;
   padding: 4px 0;
   border-bottom: 1px solid var(--border);
@@ -1043,6 +1257,103 @@ async function handlePrint() {
   .revenue-hero .value {
     font-size: 32px;
   }
+}
+
+.pnl-card {
+  margin-bottom: 16px;
+}
+
+.pnl-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.pnl-head h3 {
+  margin: 0 0 2px;
+}
+
+.pnl-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.pnl-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pnl-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pnl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  font-size: 13.5px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.pnl-row.minus {
+  color: var(--text-secondary);
+}
+
+.pnl-row.total {
+  border-bottom: none;
+  border-top: 1.5px solid var(--border);
+  margin-top: 4px;
+  padding-top: 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.pnl-row.total.is-pos strong {
+  color: var(--el-color-success-dark-2);
+}
+
+.pnl-row.total.is-neg strong {
+  color: var(--el-color-danger);
+}
+
+.pnl-ratio {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-weight: 400;
+}
+
+.mono {
+  font-variant-numeric: tabular-nums;
+}
+
+.cat-split {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-right: 8px;
+}
+
+.cat-chip {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.fee-hint {
+  display: inline-block;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 </style>

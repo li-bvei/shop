@@ -2,6 +2,8 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 
+from common.accounting import INVOICE_NUMBER_RE, VALID_TAX_RATES
+
 from .models import PurchaseRecord, Supplier
 
 
@@ -9,6 +11,7 @@ class SupplierSerializer(serializers.ModelSerializer):
     payable_override = serializers.SerializerMethodField()
     monthly_payable = serializers.SerializerMethodField()
     branch_payables = serializers.SerializerMethodField()
+    payment_status = serializers.SerializerMethodField()
 
     class Meta:
         model = Supplier
@@ -16,8 +19,41 @@ class SupplierSerializer(serializers.ModelSerializer):
             'id', 'name', 'category', 'contact', 'phone', 'address',
             'bank_name', 'bank_name_furigana', 'branch_name', 'branch_name_furigana',
             'account_type', 'account_number', 'account_holder_furigana',
-            'note', 'payable_override', 'monthly_payable', 'branch_payables',
+            'invoice_number', 'default_tax_rate',
+            'note', 'payable_override', 'monthly_payable', 'branch_payables', 'payment_status',
         ]
+        extra_kwargs = {
+            'default_tax_rate': {'required': False, 'allow_blank': True, 'allow_null': True},
+        }
+
+    def validate_invoice_number(self, value):
+        cleaned = (value or '').strip().upper()
+        if cleaned and not INVOICE_NUMBER_RE.match(cleaned):
+            raise serializers.ValidationError('invalid-invoice-number')
+        return cleaned
+
+    def validate_default_tax_rate(self, value):
+        cleaned = (value or '').strip()
+        if cleaned and cleaned not in VALID_TAX_RATES:
+            raise serializers.ValidationError('invalid-tax-rate')
+        return cleaned
+
+    def get_payment_status(self, obj):
+        entry = self.context.get('payment_statuses', {}).get(obj.id)
+        if not entry:
+            return {'paid': False, 'paid_date': None, 'note': ''}
+        if isinstance(entry, dict):
+            paid_date = entry.get('paid_date')
+            return {
+                'paid': bool(entry.get('paid')),
+                'paid_date': paid_date.isoformat() if hasattr(paid_date, 'isoformat') else paid_date,
+                'note': entry.get('note') or '',
+            }
+        return {
+            'paid': entry.paid,
+            'paid_date': entry.paid_date.isoformat() if entry.paid_date else None,
+            'note': entry.note,
+        }
 
     # Per-branch breakdown of this same month's payable, always across every
     # branch regardless of the `branch` query param (that param only narrows
@@ -67,7 +103,7 @@ class PurchaseRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseRecord
         fields = [
-            'id', 'date', 'branch', 'supplier', 'item_name', 'item_name_normalized',
+            'id', 'date', 'branch', 'supplier', 'record_type', 'tax_rate', 'item_name', 'item_name_normalized',
             'quantity', 'unit_price', 'amount', 'note',
             'price_direction', 'prior_month_avg_unit_price',
             'price_delta_amount', 'price_delta_percent',
@@ -80,7 +116,24 @@ class PurchaseRecordSerializer(serializers.ModelSerializer):
             # injects request.user.branch_id in perform_create. Admins still
             # must supply one; that's enforced in the mixin, not here.
             'branch': {'required': False},
+            'tax_rate': {'required': False, 'allow_blank': True, 'allow_null': True},
         }
+
+    def validate_tax_rate(self, value):
+        cleaned = (value or '').strip()
+        if cleaned and cleaned not in VALID_TAX_RATES:
+            raise serializers.ValidationError('invalid-tax-rate')
+        return cleaned
+
+    def validate_quantity(self, value):
+        if value < 0:
+            raise serializers.ValidationError('must-be-non-negative')
+        return value
+
+    def validate_unit_price(self, value):
+        if value < 0:
+            raise serializers.ValidationError('must-be-non-negative')
+        return value
 
     def get_price_direction(self, obj):
         lookup = self.context.get('price_comparisons', {})

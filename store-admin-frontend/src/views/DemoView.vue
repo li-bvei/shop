@@ -49,7 +49,7 @@ const ALL_STEPS: TourStep[] = [
   { key: 'monthlyAnalysis', icon: TrendCharts, route: '/monthly-analysis' },
   { key: 'purchasing', icon: Box, route: '/purchasing', feature: 'purchasing' },
   { key: 'scheduling', icon: Calendar, route: '/scheduling', feature: 'scheduling' },
-  { key: 'attendance', icon: Clock, route: '/attendance', feature: 'scheduling' },
+  { key: 'attendance', icon: Clock, route: '/attendance', feature: 'attendance' },
   { key: 'wages', icon: Money, route: '/wages', feature: 'wages' },
   { key: 'promotions', icon: Present, route: '/promotions', feature: 'promotions' },
 ]

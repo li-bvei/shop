@@ -17,6 +17,7 @@ const routeTitleKeys: Record<string, string> = {
   'daily-report': 'dailyReport.pageTitle',
   purchasing: 'purchasing.pageTitle',
   suppliers: 'suppliers.pageTitle',
+  billing: 'nav.billing',
   products: 'products.pageTitle',
   inventory: 'inventory.pageTitle',
   staff: 'staff.pageTitle',
@@ -79,6 +80,14 @@ watch(() => route.fullPath, () => { sidebarOpen.value = false })
         <span class="demo-badge">{{ t('demo.badge') }}</span>
         <span class="demo-text">{{ t('demo.bannerText') }}</span>
       </div>
+      <div v-else-if="auth.isAccountant" class="readonly-banner is-accountant no-print">
+        <span class="readonly-badge">{{ t('readonlyBanner.accountantBadge') }}</span>
+        <span>{{ t('readonlyBanner.accountantText') }}</span>
+      </div>
+      <div v-else-if="auth.subscriptionStatus === 'readonly_expired'" class="readonly-banner is-expired no-print">
+        <span class="readonly-badge">{{ t('readonlyBanner.expiredBadge') }}</span>
+        <span>{{ t('readonlyBanner.expiredText') }}</span>
+      </div>
       <div class="app-main-body">
         <router-view v-slot="{ Component }">
           <transition name="page-fade" mode="out-in">
@@ -117,6 +126,46 @@ watch(() => route.fullPath, () => { sidebarOpen.value = false })
   border-radius: 4px;
   padding: 1px 8px;
   flex-shrink: 0;
+}
+
+.readonly-banner {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 20px;
+  font-size: 12.5px;
+}
+
+.readonly-banner.is-accountant {
+  background: #eef6ff;
+  border-bottom: 1px solid #bfdbfe;
+  color: #1e40af;
+}
+
+.readonly-banner.is-expired {
+  background: #fef2f2;
+  border-bottom: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.readonly-badge {
+  font-weight: 700;
+  border-radius: 4px;
+  padding: 1px 8px;
+  color: #fff;
+  flex-shrink: 0;
+}
+
+.is-accountant .readonly-badge {
+  background: #2563eb;
+}
+
+.is-expired .readonly-badge {
+  background: #dc2626;
 }
 
 /* The explanatory half wraps instead of being clipped on a phone — the

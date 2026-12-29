@@ -11,6 +11,25 @@ export interface DailyTrendPoint {
 export interface PaymentMethodAmount {
   paymentMethodId: string
   amount: number
+  feeRate: number
+  estimatedFee: number
+}
+
+export interface ExpenseCategoryRow {
+  category: string
+  nameJa: string
+  nameZh: string
+  dailyAmount: number
+  fixedAmount: number
+  totalAmount: number
+}
+
+export interface TaxBreakdownRow {
+  taxRate: string
+  purchasing: number
+  expenses: number
+  fixedExpenses: number
+  total: number
 }
 
 export interface SupplierRankingRow {
@@ -72,6 +91,13 @@ export interface MonthlyAnalysis {
   previousPurchasing: number
   purchasingDeltaPct: number | null
   expenses: number
+  fixedExpenses: number
+  previousFixedExpenses: number
+  fixedExpensesDeltaPct: number | null
+  wagesTotal: number | null
+  estimatedPaymentFees: number
+  estimatedOperatingProfitExclWages: number
+  estimatedOperatingProfitInclWages: number | null
   tentativeOperatingGap: number
   daysWithReports: number
   dailyAverageRevenue: number
@@ -80,6 +106,8 @@ export interface MonthlyAnalysis {
   dailyTrend: DailyTrendPoint[]
   paymentMethodBreakdown: PaymentMethodAmount[]
   supplierRanking: SupplierRankingRow[]
+  expenseByCategory: ExpenseCategoryRow[]
+  taxBreakdown: TaxBreakdownRow[]
   weekdayAverages: WeekdayAverage[]
   branchComparison: BranchComparisonRow[] | null
   dailyDetail: DailyDetailRow[]
@@ -89,9 +117,11 @@ export interface MonthlyAnalysis {
 interface MonthlyAnalysisDto extends Omit<
   MonthlyAnalysis,
   'revenue' | 'previousRevenue' | 'avgSpend' | 'previousAvgSpend' | 'purchasing' | 'previousPurchasing' |
-  'expenses' | 'tentativeOperatingGap' | 'dailyAverageRevenue' | 'highestRevenueDay' |
-  'lowestRevenueDay' | 'dailyTrend' | 'paymentMethodBreakdown' | 'supplierRanking' | 'weekdayAverages' |
-  'branchComparison'
+  'expenses' | 'fixedExpenses' | 'previousFixedExpenses' | 'fixedExpensesDeltaPct' | 'wagesTotal' | 'estimatedPaymentFees' |
+  'estimatedOperatingProfitExclWages' | 'estimatedOperatingProfitInclWages' |
+  'tentativeOperatingGap' | 'dailyAverageRevenue' | 'highestRevenueDay' |
+  'lowestRevenueDay' | 'dailyTrend' | 'paymentMethodBreakdown' | 'supplierRanking' |
+  'expenseByCategory' | 'taxBreakdown' | 'weekdayAverages' | 'branchComparison'
 > {
   revenue: string
   previousRevenue: string
@@ -100,13 +130,22 @@ interface MonthlyAnalysisDto extends Omit<
   purchasing: string
   previousPurchasing: string
   expenses: string
+  fixedExpenses?: string
+  previousFixedExpenses?: string
+  fixedExpensesDeltaPct?: number | null
+  wagesTotal?: string
+  estimatedPaymentFees?: string
+  estimatedOperatingProfitExclWages?: string
+  estimatedOperatingProfitInclWages?: string
   tentativeOperatingGap: string
   dailyAverageRevenue: string
   highestRevenueDay: { date: string; revenue: string } | null
   lowestRevenueDay: { date: string; revenue: string } | null
   dailyTrend: { date: string; revenue: string; customers: number; avgSpend: string; purchasing: string }[]
-  paymentMethodBreakdown: { paymentMethodId: string; amount: string }[]
+  paymentMethodBreakdown: { paymentMethodId: string; amount: string; feeRate?: string; estimatedFee?: string }[]
   supplierRanking: { supplierId: string; supplierName: string; amount: string }[]
+  expenseByCategory?: { category: string; nameJa: string; nameZh: string; dailyAmount: string; fixedAmount: string; totalAmount: string }[]
+  taxBreakdown?: { taxRate: string; purchasing: string; expenses: string; fixedExpenses: string; total: string }[]
   weekdayAverages: { weekday: number; nameZh: string; nameJa: string; averageRevenue: string | null }[]
   branchComparison: { branchId: string; revenue: string; previousRevenue: string; deltaPct: number | null }[] | null
 }
@@ -121,6 +160,15 @@ function fromDto(dto: MonthlyAnalysisDto): MonthlyAnalysis {
     purchasing: Number(dto.purchasing),
     previousPurchasing: Number(dto.previousPurchasing),
     expenses: Number(dto.expenses),
+    fixedExpenses: Number(dto.fixedExpenses ?? 0),
+    previousFixedExpenses: Number(dto.previousFixedExpenses ?? 0),
+    fixedExpensesDeltaPct: dto.fixedExpensesDeltaPct ?? null,
+    wagesTotal: dto.wagesTotal !== undefined && dto.wagesTotal !== null ? Number(dto.wagesTotal) : null,
+    estimatedPaymentFees: Number(dto.estimatedPaymentFees ?? 0),
+    estimatedOperatingProfitExclWages: Number(dto.estimatedOperatingProfitExclWages ?? dto.tentativeOperatingGap),
+    estimatedOperatingProfitInclWages: dto.estimatedOperatingProfitInclWages !== undefined && dto.estimatedOperatingProfitInclWages !== null
+      ? Number(dto.estimatedOperatingProfitInclWages)
+      : null,
     tentativeOperatingGap: Number(dto.tentativeOperatingGap),
     dailyAverageRevenue: Number(dto.dailyAverageRevenue),
     highestRevenueDay: dto.highestRevenueDay
@@ -134,10 +182,28 @@ function fromDto(dto: MonthlyAnalysisDto): MonthlyAnalysis {
       avgSpend: Number(p.avgSpend), purchasing: Number(p.purchasing),
     })),
     paymentMethodBreakdown: dto.paymentMethodBreakdown.map((p) => ({
-      paymentMethodId: p.paymentMethodId, amount: Number(p.amount),
+      paymentMethodId: p.paymentMethodId,
+      amount: Number(p.amount),
+      feeRate: Number(p.feeRate ?? 0),
+      estimatedFee: Number(p.estimatedFee ?? 0),
     })),
     supplierRanking: dto.supplierRanking.map((s) => ({
       supplierId: s.supplierId, supplierName: s.supplierName, amount: Number(s.amount),
+    })),
+    expenseByCategory: (dto.expenseByCategory ?? []).map((c) => ({
+      category: c.category,
+      nameJa: c.nameJa,
+      nameZh: c.nameZh,
+      dailyAmount: Number(c.dailyAmount),
+      fixedAmount: Number(c.fixedAmount),
+      totalAmount: Number(c.totalAmount),
+    })),
+    taxBreakdown: (dto.taxBreakdown ?? []).map((tb) => ({
+      taxRate: tb.taxRate,
+      purchasing: Number(tb.purchasing),
+      expenses: Number(tb.expenses),
+      fixedExpenses: Number(tb.fixedExpenses),
+      total: Number(tb.total),
     })),
     weekdayAverages: dto.weekdayAverages.map((w) => ({
       weekday: w.weekday, nameZh: w.nameZh, nameJa: w.nameJa,

@@ -49,6 +49,17 @@ onMounted(load)
       </el-button>
     </div>
 
+    <div
+      v-if="data && data.totals.pending_registrations > 0"
+      class="pending-banner"
+      @click="router.push({ name: 'platform-manage', query: { tab: 'registrations' } })"
+    >
+      <span>{{ t('platformOverview.pendingRegistrationsBanner', { n: data.totals.pending_registrations }) }}</span>
+      <el-button size="small" type="warning" plain>
+        {{ t('platformOverview.reviewRegistrations') }}
+      </el-button>
+    </div>
+
     <div class="totals">
       <div v-for="c in totalCards" :key="c.label" class="total-card">
         <div class="label">{{ c.label }}</div>
@@ -120,6 +131,22 @@ onMounted(load)
   align-items: flex-start;
   justify-content: space-between;
   margin-bottom: 14px;
+}
+
+.pending-banner {
+  margin: 0 0 14px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  background: var(--el-color-warning-light-9);
+  border: 1px solid var(--el-color-warning-light-5);
+  color: var(--el-color-warning-dark-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 500;
 }
 
 .head h2 {

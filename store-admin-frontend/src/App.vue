@@ -1,16 +1,28 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterView } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useElLocale } from '@/locale/elLocale'
+import { useAuthStore } from '@/stores/auth'
 import { startVersionWatch } from '@/utils/versionCheck'
 
 const elLocale = useElLocale()
 const { t } = useI18n()
+const auth = useAuthStore()
 
 const newVersionAvailable = ref(false)
+
+function handlePagehide() {
+  if (auth.isDemo) auth.leaveDemoOnPagehide()
+}
+
 onMounted(() => {
   startVersionWatch(() => { newVersionAvailable.value = true })
+  window.addEventListener('pagehide', handlePagehide)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', handlePagehide)
 })
 
 function reloadNow() {

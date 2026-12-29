@@ -2,6 +2,7 @@ from decimal import Decimal, InvalidOperation
 
 from rest_framework import serializers
 
+from common.accounting import VALID_EXPENSE_CATEGORIES, VALID_TAX_RATES
 from paymentmethods.models import PaymentMethodDef
 
 from .models import CashRegisterDefaults, DailyReport, DailyReportHistory
@@ -66,7 +67,7 @@ class DailyReportSerializer(serializers.ModelSerializer):
             'total_revenue', 'total_customers', 'group_count',
             'morning_revenue', 'morning_customers', 'morning_group_count',
             'payment_amounts', 'expenses', 'cash_register_counts', 'cash_register_float', 'cash_remaining',
-            'updated_by', 'updated_at',
+            'note', 'updated_by', 'updated_at',
         ]
         read_only_fields = ['updated_by', 'updated_at', 'cash_remaining']
         extra_kwargs = {
@@ -166,11 +167,23 @@ class DailyReportSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'expenses': [f'invalid-amount:{index}']})
             if amount < 0:
                 raise serializers.ValidationError({'expenses': [f'non-negative-amount-required:{index}']})
+            category = expense.get('category')
+            if category not in (None, '') and category not in VALID_EXPENSE_CATEGORIES:
+                raise serializers.ValidationError({'expenses': [f'invalid-expense-category:{index}']})
+            tax_rate = expense.get('taxRate')
+            if tax_rate not in (None, '') and str(tax_rate) not in VALID_TAX_RATES:
+                raise serializers.ValidationError({'expenses': [f'invalid-tax-rate:{index}']})
         return attrs
 
     def get_cash_remaining(self, obj):
-        cash = PaymentMethodDef.objects.filter(branch=obj.branch, protected=True).first()
-        cash_amount = Decimal(str((obj.payment_amounts or {}).get(str(cash.id), 0))) if cash else Decimal(0)
+        # Reuse a per-serializer cache of protected cash method IDs by branch
+        # so listing many reports doesn't trigger an N+1 query.
+        cash_ids = self.context.setdefault('_cash_method_ids', {})
+        if obj.branch_id not in cash_ids:
+            cash = PaymentMethodDef.objects.filter(branch_id=obj.branch_id, protected=True).first()
+            cash_ids[obj.branch_id] = str(cash.id) if cash else None
+        cash_key = cash_ids[obj.branch_id]
+        cash_amount = Decimal(str((obj.payment_amounts or {}).get(cash_key, 0))) if cash_key else Decimal(0)
         expenses = sum(Decimal(str(e.get('amount', 0) or 0)) for e in (obj.expenses or []))
         return cash_amount - expenses
 

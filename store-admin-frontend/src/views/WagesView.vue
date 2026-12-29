@@ -24,6 +24,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const branchStore = useBranchStore()
 const isAdmin = computed(() => auth.role === 'admin')
+const canSelectBranch = computed(() => auth.role === 'admin' || auth.role === 'accountant')
 const activeBranchId = ref(auth.branchId ?? '')
 const month = ref(currentMonthJst())
 const { loading, run } = useDelayedLoading()
@@ -241,7 +242,7 @@ async function handleDownload() {
 
 onMounted(async () => {
   await branchStore.ensureLoaded()
-  if (isAdmin.value && !activeBranchId.value) {
+  if (canSelectBranch.value && !activeBranchId.value) {
     activeBranchId.value = branchStore.list[0]?.id ?? ''
     if (activeBranchId.value) return // the watch below loads it
   }
@@ -273,17 +274,19 @@ watch([activeBranchId, month], async (_next, [oldBranch, oldMonth]) => {
       </div>
 
       <div class="toolbar">
-        <el-select v-if="isAdmin" v-model="activeBranchId" style="width: 170px">
+        <el-select v-if="canSelectBranch" v-model="activeBranchId" style="width: 170px">
           <el-option v-for="branch in branchStore.list" :key="branch.id" :value="branch.id" :label="branchDisplayName(branch, locale)" />
         </el-select>
         <span v-else class="branch-label">{{ branchLabel(activeBranchId) }}</span>
         <el-date-picker v-model="month" type="month" value-format="YYYY-MM" :clearable="false" style="width: 150px" />
-        <el-button type="primary" :disabled="!!closing && closing.status !== 'draft'" @click="calculate">{{ t('wages.calculateUpdate') }}</el-button>
-        <el-button type="success" :disabled="!closing || closing.status === 'locked'" :loading="closingBusy" @click="confirmMonth">
-          {{ closing?.status === 'confirmed' && isAdmin ? t('wages.lockThisMonth') : t('wages.confirmThisMonth') }}
-        </el-button>
-        <el-button v-if="isAdmin && closing?.status === 'confirmed'" @click="unconfirmMonth">{{ t('wages.unconfirmThisMonth') }}</el-button>
-        <el-button v-if="isAdmin && closing?.status === 'locked'" @click="unlockMonth">{{ t('wages.unlockThisMonth') }}</el-button>
+        <template v-if="!auth.isReadOnly">
+          <el-button type="primary" :disabled="!!closing && closing.status !== 'draft'" @click="calculate">{{ t('wages.calculateUpdate') }}</el-button>
+          <el-button type="success" :disabled="!closing || closing.status === 'locked'" :loading="closingBusy" @click="confirmMonth">
+            {{ closing?.status === 'confirmed' && isAdmin ? t('wages.lockThisMonth') : t('wages.confirmThisMonth') }}
+          </el-button>
+          <el-button v-if="isAdmin && closing?.status === 'confirmed'" @click="unconfirmMonth">{{ t('wages.unconfirmThisMonth') }}</el-button>
+          <el-button v-if="isAdmin && closing?.status === 'locked'" @click="unlockMonth">{{ t('wages.unlockThisMonth') }}</el-button>
+        </template>
       </div>
 
       <div v-loading="loading" class="wage-table-wrap">
@@ -292,11 +295,11 @@ watch([activeBranchId, month], async (_next, [oldBranch, oldMonth]) => {
             <template #default="{ row }">
               <div class="advanced-row">
                 <span>{{ t('wages.calculationPeriod') }}</span>
-                <el-date-picker v-model="row.calculationPeriodStart" type="date" value-format="YYYY-MM-DD" size="small" />
+                <el-date-picker v-model="row.calculationPeriodStart" type="date" value-format="YYYY-MM-DD" size="small" :disabled="auth.isReadOnly || closing.status !== 'draft'" />
                 <span>〜</span>
-                <el-date-picker v-model="row.calculationPeriodEnd" type="date" value-format="YYYY-MM-DD" size="small" />
-                <el-button size="small" :disabled="closing.status !== 'draft'" @click="savePeriod(row)">{{ t('common.save') }}</el-button>
-                <el-button link size="small" :disabled="closing.status !== 'draft'" @click="clearPeriod(row)">{{ t('wages.resetToDefault') }}</el-button>
+                <el-date-picker v-model="row.calculationPeriodEnd" type="date" value-format="YYYY-MM-DD" size="small" :disabled="auth.isReadOnly || closing.status !== 'draft'" />
+                <el-button v-if="!auth.isReadOnly" size="small" :disabled="closing.status !== 'draft'" @click="savePeriod(row)">{{ t('common.save') }}</el-button>
+                <el-button v-if="!auth.isReadOnly" link size="small" :disabled="closing.status !== 'draft'" @click="clearPeriod(row)">{{ t('wages.resetToDefault') }}</el-button>
                 <small v-if="employeeFor(row)?.leaveDate?.startsWith(month)">{{ t('wages.calculatedThroughLeaveDate') }}</small>
               </div>
             </template>
@@ -304,7 +307,7 @@ watch([activeBranchId, month], async (_next, [oldBranch, oldMonth]) => {
           <el-table-column prop="employeeName" :label="t('scheduling.employee')" min-width="130">
             <template #default="{ row }">
               <span>{{ row.employeeName }}</span>
-              <el-button v-if="row.hourlyRate === null" link type="danger" class="set-rate-link" @click="router.push('/staff')">
+              <el-button v-if="row.hourlyRate === null && !auth.isReadOnly" link type="danger" class="set-rate-link" @click="router.push('/staff')">
                 {{ t('wages.setHourlyRateFirst') }}
               </el-button>
             </template>
@@ -316,26 +319,26 @@ watch([activeBranchId, month], async (_next, [oldBranch, oldMonth]) => {
           <el-table-column :label="t('wages.transportationAmount2')" width="180">
             <template #default="{ row }">
               <div class="stacked-cell">
-                <el-input-number v-model="row.monthlyTransportationOverride" :placeholder="String(row.transportationAmount)" :min="0" :controls="false" size="small" :disabled="closing.status !== 'draft'" @change="saveTransportation(row)" />
+                <el-input-number v-model="row.monthlyTransportationOverride" :placeholder="String(row.transportationAmount)" :min="0" :controls="false" size="small" :disabled="auth.isReadOnly || closing.status !== 'draft'" @change="saveTransportation(row)" />
                 <el-input
                   v-if="row.monthlyTransportationOverride !== null && row.monthlyTransportationOverride !== undefined"
                   v-model="row.transportationOverrideReason"
                   size="small"
                   :placeholder="t('wages.transportationOverrideReason')"
-                  :disabled="closing.status !== 'draft'"
+                  :disabled="auth.isReadOnly || closing.status !== 'draft'"
                   @change="saveTransportation(row)"
                 />
               </div>
             </template>
           </el-table-column>
           <el-table-column :label="t('wages.bonusAmount')" width="130">
-            <template #default="{ row }"><el-input-number v-model="row.bonusAmount" :min="0" :controls="false" size="small" :disabled="closing.status !== 'draft'" /></template>
+            <template #default="{ row }"><el-input-number v-model="row.bonusAmount" :min="0" :controls="false" size="small" :disabled="auth.isReadOnly || closing.status !== 'draft'" /></template>
           </el-table-column>
           <el-table-column :label="t('wages.bonusNote')" min-width="180">
             <template #default="{ row }">
               <div class="stacked-cell">
-                <el-input v-model="row.bonusNote" size="small" :placeholder="t('wages.bonusNotePlaceholder')" :disabled="closing.status !== 'draft'" />
-                <el-button size="small" :disabled="closing.status !== 'draft'" @click="saveBonus(row)">{{ t('wages.saveBonusRow') }}</el-button>
+                <el-input v-model="row.bonusNote" size="small" :placeholder="t('wages.bonusNotePlaceholder')" :disabled="auth.isReadOnly || closing.status !== 'draft'" />
+                <el-button v-if="!auth.isReadOnly" size="small" :disabled="closing.status !== 'draft'" @click="saveBonus(row)">{{ t('wages.saveBonusRow') }}</el-button>
               </div>
             </template>
           </el-table-column>

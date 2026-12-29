@@ -4,16 +4,38 @@ export interface Branch {
   id: string
   nameZh: string
   nameJa: string
+  enableMorningSplit: boolean
+  enableCashRegisterCount: boolean
+  enableTaxInvoice: boolean
+  enableReportNote: boolean
+  monthlyRevenueTarget: number | null
+  purchasingRatioAlertPct: number | null
 }
 
 interface BranchDto {
   id: string
   name_zh: string
   name_ja: string
+  enable_morning_split?: boolean
+  enable_cash_register_count?: boolean
+  enable_tax_invoice?: boolean
+  enable_report_note?: boolean
+  monthly_revenue_target?: string | number | null
+  purchasing_ratio_alert_pct?: string | number | null
 }
 
 function fromBranchDto(dto: BranchDto): Branch {
-  return { id: dto.id, nameZh: dto.name_zh, nameJa: dto.name_ja }
+  return {
+    id: dto.id,
+    nameZh: dto.name_zh,
+    nameJa: dto.name_ja,
+    enableMorningSplit: dto.enable_morning_split ?? true,
+    enableCashRegisterCount: dto.enable_cash_register_count ?? true,
+    enableTaxInvoice: dto.enable_tax_invoice ?? true,
+    enableReportNote: dto.enable_report_note ?? true,
+    monthlyRevenueTarget: dto.monthly_revenue_target != null ? Number(dto.monthly_revenue_target) : null,
+    purchasingRatioAlertPct: dto.purchasing_ratio_alert_pct != null ? Number(dto.purchasing_ratio_alert_pct) : null,
+  }
 }
 
 export async function fetchBranches(): Promise<Branch[]> {
@@ -35,6 +57,28 @@ function generateBranchId(): string {
 
 export async function updateBranch(id: string, nameZh: string, nameJa: string): Promise<void> {
   await http.patch(`/branches/${id}/`, { name_zh: nameZh, name_ja: nameJa })
+}
+
+export async function updateBranchConfig(
+  id: string,
+  config: {
+    enableMorningSplit?: boolean
+    enableCashRegisterCount?: boolean
+    enableTaxInvoice?: boolean
+    enableReportNote?: boolean
+    monthlyRevenueTarget?: number | null
+    purchasingRatioAlertPct?: number | null
+  },
+): Promise<Branch> {
+  const dto = await http.patch<BranchDto>(`/branches/${id}/`, {
+    ...(config.enableMorningSplit !== undefined ? { enable_morning_split: config.enableMorningSplit } : {}),
+    ...(config.enableCashRegisterCount !== undefined ? { enable_cash_register_count: config.enableCashRegisterCount } : {}),
+    ...(config.enableTaxInvoice !== undefined ? { enable_tax_invoice: config.enableTaxInvoice } : {}),
+    ...(config.enableReportNote !== undefined ? { enable_report_note: config.enableReportNote } : {}),
+    ...(config.monthlyRevenueTarget !== undefined ? { monthly_revenue_target: config.monthlyRevenueTarget } : {}),
+    ...(config.purchasingRatioAlertPct !== undefined ? { purchasing_ratio_alert_pct: config.purchasingRatioAlertPct } : {}),
+  })
+  return fromBranchDto(dto)
 }
 
 export async function deleteBranch(id: string): Promise<void> {
@@ -62,6 +106,8 @@ export interface PaymentMethodDef {
    * never typed — the server fills it from the previous report's shortfall.
    * '' for an ordinary method. */
   autoSource: string
+  /** Optional settlement commission rate in percent (0.00–100.00). */
+  feeRate: number
   /** False once "deleted" — the row itself is kept (not hard-deleted) so
    * historical daily-report amounts filed under its id can still resolve
    * to a name in monthly/yearly reports instead of showing a bare number.
@@ -81,6 +127,7 @@ interface PaymentMethodDto {
   protected: boolean
   active: boolean
   auto_source?: string
+  fee_rate?: string | number
 }
 
 function fromPaymentMethodDto(dto: PaymentMethodDto): PaymentMethodDef {
@@ -93,6 +140,7 @@ function fromPaymentMethodDto(dto: PaymentMethodDto): PaymentMethodDef {
     sortOrder: dto.sort_order,
     protected: dto.protected,
     autoSource: dto.auto_source ?? '',
+    feeRate: Number(dto.fee_rate ?? 0),
     active: dto.active,
   }
 }
@@ -104,6 +152,10 @@ export async function fetchPaymentMethods(branchId: string): Promise<PaymentMeth
 
 export async function renamePaymentMethod(id: number, name: string): Promise<void> {
   await http.patch(`/payment-methods/${id}/`, { custom_name: name })
+}
+
+export async function updatePaymentMethodFeeRate(id: number, feeRate: number): Promise<void> {
+  await http.patch(`/payment-methods/${id}/`, { fee_rate: feeRate.toFixed(2) })
 }
 
 export async function deletePaymentMethod(id: number): Promise<void> {
@@ -138,6 +190,8 @@ export interface ExpenseSuggestion {
   itemName: string
   lastAmount: number
   lastPurpose: string
+  lastCategory?: string
+  lastTaxRate?: string
   useCount: number
 }
 

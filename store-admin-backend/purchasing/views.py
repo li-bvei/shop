@@ -1,21 +1,37 @@
+import csv
+import io
 import django_filters
 from collections import defaultdict
 from datetime import date
+from django.db import transaction
 from django.db.models import Count, Sum
+from django.http import HttpResponse
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters as drf_filters, serializers, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
+from common.accounting import INVOICE_NUMBER_RE, VALID_TAX_RATES
+from common.audit import log_audit
+from common.features import org_visible_feature_enabled
+from common.monthly_lock import assert_month_open, closed_branch_months
 from common.permissions import BranchScopedQuerysetMixin, branches_in_scope
+from dashboard.accounting_export import encode_csv_text
 
 from branches.models import Branch
-from .models import PurchaseItemSeed, PurchaseRecord, Supplier, SupplierMonthlyPayableOverride
+from .models import (
+    PurchaseItemSeed, PurchaseRecord, Supplier, SupplierMonthlyPayableOverride, SupplierMonthlyPayment,
+)
 from .serializers import PurchaseRecordSerializer, SupplierSerializer
-from .services import compute_price_comparisons, compute_prior_purchase_deltas
+from .services import (
+    compute_price_comparisons,
+    compute_prior_purchase_deltas,
+    resolve_supplier_payment_statuses,
+    target_branches_for_supplier_payment,
+)
 from .utils import normalize_item_name
 
 
@@ -45,7 +61,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
             raise ValidationError({'month': ['Use YYYY-MM.']})
 
         user = self.request.user
-        branch_id = self.request.query_params.get('branch') if user.role == user.Role.ADMIN else user.branch_id
+        branch_id = self.request.query_params.get('branch') if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT) else user.branch_id
         if branch_id and not Branch.objects.filter(id=branch_id, organization_id=user.organization_id).exists():
             raise ValidationError({'branch': ['branch-outside-organization']})
         return month, branch_id
@@ -60,12 +76,21 @@ class SupplierViewSet(viewsets.ModelViewSet):
                 branch_id=branch_id,
                 month=month,
             ).values_list('supplier_id', 'amount'))
+        org_id = self.request.user.organization_id
+        if branch_id:
+            scope_branch_ids = [branch_id]
+        else:
+            scope_branch_ids = list(
+                Branch.objects.filter(organization_id=org_id).values_list('id', flat=True),
+            )
+        payment_statuses = resolve_supplier_payment_statuses(org_id, month, scope_branch_ids)
         return {
             **context, 'payable_month': month, 'payable_branch_id': branch_id, 'payable_overrides': overrides,
+            'payment_statuses': payment_statuses,
             'branch_payables': self._branch_payables(month),
-            # The breakdown covers every branch only for an admin; a branch
-            # account's is empty, so its total must not be built from it.
-            'branch_payables_complete': self.request.user.role == self.request.user.Role.ADMIN,
+            # The breakdown covers every branch only for an admin/accountant;
+            # a branch account's is empty, so its total must not be built from it.
+            'branch_payables_complete': self.request.user.role in (self.request.user.Role.ADMIN, self.request.user.Role.ACCOUNTANT),
         }
 
     def _branch_payables(self, month):
@@ -75,12 +100,12 @@ class SupplierViewSet(viewsets.ModelViewSet):
         Same override-wins-over-auto-sum rule as get_monthly_payable, just
         grouped by branch instead of collapsed into one total.
 
-        Admin only: a branch account's `monthly_payable` is already forced to
-        just its own branch (_payable_scope), and it must stay that way —
-        this cross-branch breakdown would otherwise leak other branches'
+        Admin/accountant only: a branch account's `monthly_payable` is already
+        forced to just its own branch (_payable_scope), and it must stay that
+        way — this cross-branch breakdown would otherwise leak other branches'
         totals to an account that isn't supposed to see them."""
         user = self.request.user
-        if user.role != user.Role.ADMIN:
+        if user.role not in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return {}
         org_id = user.organization_id
         totals = defaultdict(dict)
@@ -110,6 +135,7 @@ class SupplierViewSet(viewsets.ModelViewSet):
         month, branch_id = self._payable_scope()
         if not branch_id:
             raise ValidationError({'branch': ['A branch is required.']})
+        assert_month_open(branch_id, month)
         amount = request.data.get('amount')
         if amount is None:
             SupplierMonthlyPayableOverride.objects.filter(
@@ -121,7 +147,177 @@ class SupplierViewSet(viewsets.ModelViewSet):
         row, _ = SupplierMonthlyPayableOverride.objects.update_or_create(
             supplier=supplier, branch_id=branch_id, month=month, defaults={'amount': parsed},
         )
+        log_audit(
+            organization=request.user.organization, actor=request.user,
+            action='supplier.payable_override', target_type='supplier', target_id=supplier.id,
+            summary=f'{supplier.name} {month:%Y-%m} = ¥{parsed}',
+            metadata={'branch': branch_id, 'month': month.strftime('%Y-%m'), 'amount': str(parsed)},
+        )
         return Response({'payable_override': row.amount})
+
+    @action(detail=True, methods=['patch'], url_path='payment-status')
+    def payment_status(self, request, pk=None):
+        """PATCH /api/suppliers/<id>/payment-status/?month=YYYY-MM&branch=<id>
+        Marks a supplier's monthly payable as paid or unpaid with optional date & note.
+        Stored strictly per-branch so single-branch and all-branches views never diverge."""
+        supplier = self.get_object()
+        month, branch_id = self._payable_scope()
+
+        paid = bool(request.data.get('paid'))
+        raw_paid_date = request.data.get('paid_date')
+        paid_date = None
+        if paid:
+            if raw_paid_date:
+                try:
+                    paid_date = date.fromisoformat(str(raw_paid_date))
+                except ValueError:
+                    raise ValidationError({'paid_date': ['Use YYYY-MM-DD.']})
+            else:
+                paid_date = timezone.localdate()
+        note = (request.data.get('note') or '').strip()[:255]
+
+        target_branch_ids = target_branches_for_supplier_payment(
+            request.user.organization_id, month, supplier.id, branch_id,
+        )
+        with transaction.atomic():
+            for bid in target_branch_ids:
+                SupplierMonthlyPayment.objects.update_or_create(
+                    supplier=supplier,
+                    branch_scope=bid,
+                    month=month,
+                    defaults={
+                        'paid': paid,
+                        'paid_date': paid_date,
+                        'note': note,
+                        'updated_by': request.user,
+                    },
+                )
+            # Clean up any legacy __all__ row so only per-branch rows remain.
+            SupplierMonthlyPayment.objects.filter(
+                supplier=supplier,
+                branch_scope=SupplierMonthlyPayment.ALL_BRANCHES_SCOPE,
+                month=month,
+            ).delete()
+
+        log_audit(
+            organization=request.user.organization, actor=request.user,
+            action='supplier.payment_status', target_type='supplier', target_id=supplier.id,
+            summary=f'{supplier.name} {month:%Y-%m} -> {"paid" if paid else "unpaid"}',
+            metadata={'branches': target_branch_ids, 'month': month.strftime('%Y-%m'), 'paid': paid},
+        )
+        return Response({
+            'paid': paid,
+            'paid_date': paid_date.isoformat() if paid_date else None,
+            'note': note,
+        })
+
+    @action(detail=False, methods=['get'])
+    def zenginkyo(self, request):
+        """GET /api/suppliers/zenginkyo/?month=YYYY-MM&branch=<id>&unpaid_only=1&encoding=sjis|utf8
+        Exports a Japanese bank transfer summary CSV (振込一覧 CSV) for monthly
+        supplier payables."""
+        month, branch_id = self._payable_scope()
+        unpaid_only = request.query_params.get('unpaid_only') in ('1', 'true', 'True')
+        encoding = (request.query_params.get('encoding') or 'sjis').strip().lower()
+        if encoding not in ('sjis', 'utf8'):
+            encoding = 'sjis'
+        include_tax = org_visible_feature_enabled(request.user.organization, 'tax')
+        serializer = self.get_serializer(self.get_queryset(), many=True)
+        buf = io.StringIO(newline='')
+        writer = csv.writer(buf, lineterminator='\r\n')
+        headers = [
+            '仕入先名', '銀行名', '銀行名カナ', '支店名', '支店名カナ',
+            '口座種別', '口座番号', '受取人名カナ', '振込金額(円)',
+        ]
+        if include_tax:
+            headers.append('インボイス番号')
+        headers.append('支払状況')
+        writer.writerow(headers)
+        for row in serializer.data:
+            amount = row['payable_override'] if row['payable_override'] is not None else row['monthly_payable']
+            if not amount or int(amount) <= 0:
+                continue
+            is_paid = bool((row.get('payment_status') or {}).get('paid'))
+            if unpaid_only and is_paid:
+                continue
+            line = [
+                row['name'], row['bank_name'], row['bank_name_furigana'],
+                row['branch_name'], row['branch_name_furigana'],
+                row['account_type'], row['account_number'], row['account_holder_furigana'],
+                str(int(amount)),
+            ]
+            if include_tax:
+                line.append(row.get('invoice_number') or '')
+            line.append('支払済' if is_paid else '未払')
+            writer.writerow(line)
+        csv_bytes, is_lossy = encode_csv_text(buf.getvalue(), encoding)
+        charset = 'shift_jis' if encoding == 'sjis' else 'utf-8'
+        resp = HttpResponse(csv_bytes, content_type=f'text/csv; charset={charset}')
+        resp['Content-Disposition'] = f'attachment; filename="transfer_list_{month:%Y-%m}.csv"'
+        if is_lossy:
+            resp['X-Encoding-Lossy'] = '1'
+            resp['Access-Control-Expose-Headers'] = 'X-Encoding-Lossy, Content-Disposition'
+        return resp
+
+    @action(detail=False, methods=['post'])
+    def bulk_import(self, request):
+        """POST /api/suppliers/bulk_import/ {rows: [...], confirm: bool}
+        Batch-imports suppliers from parsed CSV/Excel rows with preview & validation."""
+        raw_rows = request.data.get('rows')
+        if not isinstance(raw_rows, list) or not raw_rows:
+            raise ValidationError({'rows': ['Must be a non-empty list.']})
+        if len(raw_rows) > 500:
+            raise ValidationError({'rows': ['Maximum 500 rows per import.']})
+        org = request.user.organization
+        existing_names = set(Supplier.objects.filter(organization=org).values_list('name', flat=True))
+        to_create = []
+        errors = []
+        seen_names = set()
+        for idx, item in enumerate(raw_rows, start=1):
+            if not isinstance(item, dict):
+                errors.append({'row': idx, 'error': 'invalid-row'})
+                continue
+            name = (str(item.get('name') or '')).strip()
+            if not name:
+                errors.append({'row': idx, 'error': 'name-required'})
+                continue
+            if name in existing_names or name in seen_names:
+                continue
+            inv = (str(item.get('invoice_number') or '')).strip().upper()
+            if inv and not INVOICE_NUMBER_RE.match(inv):
+                errors.append({'row': idx, 'error': 'invalid-invoice-number'})
+                continue
+            tax = (str(item.get('default_tax_rate') or '')).strip()
+            if tax and tax not in VALID_TAX_RATES:
+                tax = ''
+            seen_names.add(name)
+            to_create.append(Supplier(
+                organization=org,
+                name=name[:150],
+                category=(str(item.get('category') or '')).strip()[:100],
+                contact=(str(item.get('contact') or '')).strip()[:100],
+                phone=(str(item.get('phone') or '')).strip()[:30],
+                address=(str(item.get('address') or '')).strip()[:255],
+                bank_name=(str(item.get('bank_name') or '')).strip()[:100],
+                branch_name=(str(item.get('branch_name') or '')).strip()[:100],
+                account_type=(str(item.get('account_type') or '')).strip()[:20],
+                account_number=(str(item.get('account_number') or '')).strip()[:30],
+                account_holder_furigana=(str(item.get('account_holder_furigana') or '')).strip()[:255],
+                invoice_number=inv,
+                default_tax_rate=tax,
+                note=(str(item.get('note') or '')).strip(),
+            ))
+        if not request.data.get('confirm'):
+            return Response({
+                'readyCount': len(to_create),
+                'skippedDuplicates': len(raw_rows) - len(to_create) - len(errors),
+                'errors': errors[:30],
+            })
+        if errors:
+            raise ValidationError({'errors': errors[:30]})
+        with transaction.atomic():
+            Supplier.objects.bulk_create(to_create)
+        return Response({'importedCount': len(to_create)})
 
 
 class PurchasePagination(PageNumberPagination):
@@ -160,6 +356,22 @@ class PurchaseRecordViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
     ordering_fields = ['date', 'unit_price', 'amount', 'item_name']
     ordering = ['-date', '-id']
     pagination_class = PurchasePagination
+
+    def perform_create(self, serializer):
+        branch = serializer.validated_data.get('branch')
+        branch_id = branch.id if branch else self.request.user.branch_id
+        assert_month_open(branch_id, serializer.validated_data.get('date'))
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        target_date = serializer.validated_data.get('date') or serializer.instance.date
+        assert_month_open(serializer.instance.branch_id, serializer.instance.date)
+        assert_month_open(serializer.instance.branch_id, target_date)
+        super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        assert_month_open(instance.branch_id, instance.date)
+        super().perform_destroy(instance)
 
     def filter_queryset(self, queryset):
         queryset = super().filter_queryset(queryset)
@@ -302,7 +514,22 @@ class PurchaseRecordViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
             return Response({'matchedCount': count, 'preview': preview})
 
         if count:
+            # Verify neither matched rows' current months nor target replacement
+            # date fall inside a closed month (月次締め).
+            matched_pairs = list(queryset.values_list('branch_id', 'date'))
+            branch_ids_in_match = {b for b, _ in matched_pairs}
+            dates_to_check = [d for _, d in matched_pairs]
+            if replace_date:
+                dates_to_check.append(replace_date)
+            if closed_branch_months(branch_ids_in_match, dates_to_check):
+                raise PermissionDenied('month-closed')
             queryset.update(**update_fields)
+            log_audit(
+                organization=request.user.organization, actor=request.user,
+                action='purchase.bulk_replace', target_type='purchase_record',
+                summary=f'Bulk replaced {count} purchase records',
+                metadata={'count': count, 'match': match, 'replace': replace},
+            )
         return Response({'replacedCount': count})
 
     @action(detail=False, methods=['get'])

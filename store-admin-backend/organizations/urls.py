@@ -3,11 +3,25 @@ from django.urls import path
 from .views import (
     PlatformBranchDetailView, PlatformOrganizationBranchesView, PlatformOrganizationDetailView,
     PlatformOrganizationFeaturesView, PlatformOrganizationListView, PlatformOrganizationUsersView,
-    PlatformOverviewView, PlatformUserDetailView, PlatformUserResetPasswordView, PlatformUserSetActiveView,
+    PlatformOverviewView, PlatformRegistrationApproveView, PlatformRegistrationListView,
+    PlatformRegistrationRejectView, PlatformUserDetailView, PlatformUserResetPasswordView,
+    PlatformUserSetActiveView, PublicRegistrationView,
 )
 
 urlpatterns = [
+    path('public/register/', PublicRegistrationView.as_view(), name='public-register'),
     path('platform/overview/', PlatformOverviewView.as_view(), name='platform-overview'),
+    path('platform/registrations/', PlatformRegistrationListView.as_view(), name='platform-registrations'),
+    path(
+        'platform/registrations/<int:reg_id>/approve/',
+        PlatformRegistrationApproveView.as_view(),
+        name='platform-registration-approve',
+    ),
+    path(
+        'platform/registrations/<int:reg_id>/reject/',
+        PlatformRegistrationRejectView.as_view(),
+        name='platform-registration-reject',
+    ),
     path('platform/organizations/', PlatformOrganizationListView.as_view(), name='platform-organizations'),
     path(
         'platform/organizations/<int:org_id>/',

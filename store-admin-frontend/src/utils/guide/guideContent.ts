@@ -26,7 +26,7 @@
 
 /** Who a chapter is written for. A chapter is shown when the reader's own
  * role appears here; `all` means everyone. */
-export type GuideAudience = 'all' | 'admin' | 'branch' | 'staff'
+export type GuideAudience = 'all' | 'admin' | 'branch' | 'staff' | 'accountant'
 
 export interface GuideSection {
   /** i18n key suffix under `guide.sections.<id>`. */
@@ -48,15 +48,15 @@ export interface GuideSection {
 
 export const GUIDE_SECTIONS: GuideSection[] = [
   { id: 'gettingStarted', audiences: ['all'], stepCount: 4, noteCount: 3 },
-  { id: 'dashboard', audiences: ['admin', 'branch'], route: '/dashboard', stepCount: 3, noteCount: 1 },
-  { id: 'dailyReport', audiences: ['admin', 'branch'], route: '/daily-report', stepCount: 6, noteCount: 4 },
-  { id: 'monthlyAnalysis', audiences: ['admin', 'branch'], route: '/monthly-analysis', stepCount: 5, noteCount: 3 },
+  { id: 'dashboard', audiences: ['admin', 'branch', 'accountant'], route: '/dashboard', stepCount: 3, noteCount: 1 },
+  { id: 'dailyReport', audiences: ['admin', 'branch', 'accountant'], route: '/daily-report', stepCount: 6, noteCount: 4 },
+  { id: 'monthlyAnalysis', audiences: ['admin', 'branch', 'accountant'], route: '/monthly-analysis', stepCount: 5, noteCount: 3 },
   {
-    id: 'purchasing', audiences: ['admin', 'branch'], route: '/purchasing',
+    id: 'purchasing', audiences: ['admin', 'branch', 'accountant'], route: '/purchasing',
     feature: 'purchasing', stepCount: 4, noteCount: 2,
   },
   {
-    id: 'suppliers', audiences: ['admin', 'branch'], route: '/suppliers',
+    id: 'suppliers', audiences: ['admin', 'branch', 'accountant'], route: '/suppliers',
     feature: 'suppliers', stepCount: 3, noteCount: 2,
   },
   { id: 'staff', audiences: ['admin', 'branch'], route: '/staff', stepCount: 3, noteCount: 2 },
@@ -66,11 +66,11 @@ export const GUIDE_SECTIONS: GuideSection[] = [
   },
   {
     id: 'attendance', audiences: ['admin', 'branch'], route: '/attendance',
-    feature: 'scheduling', stepCount: 5, noteCount: 4,
+    feature: 'attendance', stepCount: 5, noteCount: 4,
   },
   {
     id: 'myAttendance', audiences: ['staff'], route: '/my-attendance',
-    feature: 'scheduling', stepCount: 4, noteCount: 3,
+    feature: 'attendance', stepCount: 4, noteCount: 3,
   },
   { id: 'wages', audiences: ['admin', 'branch'], route: '/wages', feature: 'wages', stepCount: 4, noteCount: 3 },
   { id: 'demo', audiences: ['admin', 'branch'], route: '/demo', stepCount: 2, noteCount: 1 },

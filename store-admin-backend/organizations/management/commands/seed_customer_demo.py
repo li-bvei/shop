@@ -40,13 +40,24 @@ from django.db import transaction
 from django.utils import timezone
 
 from accounts.models import User
+from billing.models import CreditCustomer, Invoice, InvoiceLine
 from branches.models import Branch
-from dailyreports.models import CashRegisterDefaults, DailyReport
+from common.audit import log_audit
+from dailyreports.models import CashRegisterDefaults, DailyReport, DailyReportHistory
+from dashboard.models import MonthlyClosing, MonthlyExpense
 from inventory.models import Product, Stock, StockTransaction
-from organizations.demo import DEMO_ORG_CODE, DEMO_PREFIX
-from organizations.models import Organization
+from organizations.demo import DEMO_ORG_CODE
+from organizations.demo_session import demo_reset_lock
+from organizations.models import AuditLog, DemoState, Organization
 from paymentmethods.models import PaymentMethodDef, seed_default_payment_methods
-from purchasing.models import PurchaseRecord, Supplier
+from promotions.models import (
+    Campaign, CheckInRecord, CheckinMilestone, CheckinMilestoneClaim, Customer,
+    LotteryDraw, Milestone, MilestoneClaim, PointsLedger, Prize, RedemptionOption,
+    RiskEvent, SpendVerification, StaffPermission, Voucher,
+)
+from purchasing.models import (
+    PurchaseItemSeed, PurchaseRecord, Supplier, SupplierMonthlyPayableOverride, SupplierMonthlyPayment,
+)
 from scheduling.attendance import apply_exception_minutes
 from scheduling.models import (
     ActualWorkRecord, AttendanceCorrectionRequest, AttendancePunch, SchedulePeriod, Shift, ShiftTemplate,
@@ -57,56 +68,123 @@ from wages.calculation import generate_wage_results
 from wages.models import WageMonthlyClosing, WageRule
 
 # A fixed seed makes every run of the demo produce the same numbers, so a
-# salesperson who rehearsed on "¥412,000 on the 14th" sees that same figure
-# in front of the customer. Randomness here is for *texture*, not surprise.
+# salesperson who rehearsed on a given day sees that same figure in front of
+# the customer. Randomness here is for *texture*, not surprise.
 RANDOM_SEED = 20261101
 
 DEMO_BRANCHES = (
-    ('b1', f'{DEMO_PREFIX} 心斋桥店', f'{DEMO_PREFIX} 心斎橋店', 1.00),
-    ('b2', f'{DEMO_PREFIX} 难波店', f'{DEMO_PREFIX} 難波店', 0.72),
-    ('b3', f'{DEMO_PREFIX} 梅田店', f'{DEMO_PREFIX} 梅田店', 0.55),
+    ('b1', '心斋桥本店', '心斎橋本店', 1.00),
+    ('b2', '难波道顿堀店', '難波道頓堀店', 0.78),
+    ('b3', '梅田茶屋町店', '梅田茶屋町店', 0.62),
 )
 
-# (account, password, role, branch index or None)
+# (account, password, display_name, role, branch index or None)
 DEMO_ACCOUNTS = (
-    ('demo-admin', 'demo-admin-2026', f'{DEMO_PREFIX} 总部管理员', User.Role.ADMIN, None),
-    ('demo-branch', 'demo-branch-2026', f'{DEMO_PREFIX} 心斎橋店长', User.Role.BRANCH, 0),
-    ('demo-staff', 'demo-staff-2026', f'{DEMO_PREFIX} 田中（员工）', User.Role.STAFF, 0),
+    ('demo-admin', 'demo-admin-2026', '大阪味彩 总部管理员', User.Role.ADMIN, None),
+    ('demo-branch', 'demo-branch-2026', '心斎橋本店 店長', User.Role.BRANCH, 0),
+    ('demo-staff', 'demo-staff-2026', '高橋 健太', User.Role.STAFF, 0),
+    ('demo-accountant', 'demo-accountant-2026', '山田税理士事務所', User.Role.ACCOUNTANT, None),
 )
 
+# Per-branch rosters so every Osaka store feels like a real independent team
 # (name, role, work_area, employment_type, hourly_rate, transport)
-DEMO_STAFF = (
-    (f'{DEMO_PREFIX} 田中 太郎', '店長', 'hall', StaffMember.EmploymentType.HOURLY, 1450, 900),
-    (f'{DEMO_PREFIX} 鈴木 花子', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1200, 700),
-    (f'{DEMO_PREFIX} 佐藤 健', 'キッチン', 'kitchen', StaffMember.EmploymentType.HOURLY, 1350, 800),
-    (f'{DEMO_PREFIX} 李 明', 'キッチン', 'kitchen', StaffMember.EmploymentType.TEMPORARY, 1250, 0),
-    (f'{DEMO_PREFIX} 山本 美咲', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1200, 600),
-    (f'{DEMO_PREFIX} 王 偉', 'マネージャー', 'hall', StaffMember.EmploymentType.REGULAR_MONTHLY, 0, 0),
-)
+DEMO_STAFF_BY_BRANCH = {
+    'b1': (
+        ('高橋 健太', '店長', 'hall', StaffMember.EmploymentType.HOURLY, 1500, 12000),
+        ('中村 美咲', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1250, 9600),
+        ('小林 誠', '料理長', 'kitchen', StaffMember.EmploymentType.HOURLY, 1450, 11000),
+        ('陳 浩', 'キッチン', 'kitchen', StaffMember.EmploymentType.TEMPORARY, 1300, 0),
+        ('吉田 彩香', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1220, 8400),
+        ('松本 隆', 'マネージャー', 'hall', StaffMember.EmploymentType.REGULAR_MONTHLY, 0, 0),
+    ),
+    'b2': (
+        ('井上 大輔', '店長', 'hall', StaffMember.EmploymentType.HOURLY, 1480, 11000),
+        ('木村 陽菜', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1230, 8800),
+        ('林 健一', 'キッチン', 'kitchen', StaffMember.EmploymentType.HOURLY, 1380, 9200),
+        ('李 佳', 'キッチン', 'kitchen', StaffMember.EmploymentType.TEMPORARY, 1280, 0),
+        ('清水 莉子', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1200, 7500),
+        ('山口 翔', 'マネージャー', 'hall', StaffMember.EmploymentType.REGULAR_MONTHLY, 0, 0),
+    ),
+    'b3': (
+        ('斎藤 拓也', '店長', 'hall', StaffMember.EmploymentType.HOURLY, 1460, 10500),
+        ('森田 結衣', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1240, 8200),
+        ('池田 剛', 'キッチン', 'kitchen', StaffMember.EmploymentType.HOURLY, 1360, 9000),
+        ('王 磊', 'キッチン', 'kitchen', StaffMember.EmploymentType.TEMPORARY, 1260, 0),
+        ('橋本 芽衣', 'ホール', 'hall', StaffMember.EmploymentType.HOURLY, 1200, 7200),
+        ('阿部 慎一', 'マネージャー', 'hall', StaffMember.EmploymentType.REGULAR_MONTHLY, 0, 0),
+    ),
+}
 
+# Authentic Osaka market & wholesale suppliers
+# (name, category, share, contact, phone, invoice_number, default_tax_rate, bank_tuple)
 DEMO_SUPPLIERS = (
-    (f'{DEMO_PREFIX} 大阪中央青果', '野菜・果物', 0.30),
-    (f'{DEMO_PREFIX} 浪速鮮魚', '鮮魚', 0.26),
-    (f'{DEMO_PREFIX} 関西精肉卸', '精肉', 0.22),
-    (f'{DEMO_PREFIX} 近畿酒販', '酒類・飲料', 0.14),
-    (f'{DEMO_PREFIX} 日用品サプライ浪速', '消耗品', 0.08),
+    (
+        '黒門市場 青果卸', '野菜・果物', 0.28, '西村 誠', '06-6631-2410', 'T1120001045211', '8',
+        ('三菱UFJ銀行', 'ミツビシUFJギンコウ', '心斎橋支店', 'シンサイバシシテン', '普通', '1482931', 'クロモンイチバセイカオロシ'),
+    ),
+    (
+        '木津市場 浪速鮮魚', '鮮魚・海産', 0.27, '浜田 豊', '06-6649-1820', 'T2120001088342', '8',
+        ('三井住友銀行', 'ミツイスミトモギンコウ', '難波支店', 'ナンバシテン', '普通', '2910482', 'キヅイチバナニワセンギョ'),
+    ),
+    (
+        '鶴橋 関西精肉問屋', '精肉', 0.22, '金城 浩二', '06-6717-3350', 'T3120001062910', '8',
+        ('みずほ銀行', 'ミズホギンコウ', '梅田支店', 'ウメダシテン', '当座', '3094812', 'ツルハシカンサイセイニク'),
+    ),
+    (
+        '大阪北浜 酒販', '酒類・飲料', 0.15, '藤本 達也', '06-6222-7741', 'T4120001091205', '10',
+        ('りそな銀行', 'リソナギンコウ', '本町支店', 'ホンマチシテン', '普通', '4512098', 'オオサカキタハマシュハン'),
+    ),
+    (
+        '道具屋筋 厨房サプライ', '消耗品・備品', 0.08, '岡本 智子', '06-6633-5190', '', '10',
+        ('関西みらい銀行', 'カンサイミライギンコウ', '難波支店', 'ナンバシテン', '普通', '5821034', 'ドウグヤスジチュウボウサプライ'),
+    ),
 )
 
 DEMO_PRODUCTS = (
-    (f'{DEMO_PREFIX} 生ビール中ジョッキ', 'ドリンク', '杯', 650, 190, 40),
-    (f'{DEMO_PREFIX} ハイボール', 'ドリンク', '杯', 550, 150, 40),
-    (f'{DEMO_PREFIX} 刺身盛り合わせ', '料理', '皿', 1800, 820, 10),
-    (f'{DEMO_PREFIX} 唐揚げ', '料理', '皿', 680, 240, 20),
-    (f'{DEMO_PREFIX} 季節の野菜天ぷら', '料理', '皿', 980, 350, 15),
-    (f'{DEMO_PREFIX} おしぼり', '消耗品', '個', 0, 12, 200),
+    ('生ビール（スーパードライ中）', 'ドリンク', '杯', 620, 185, 40),
+    ('角ハイボール', 'ドリンク', '杯', 520, 140, 40),
+    ('黒門直送 お造り五種盛り', '料理', '皿', 1880, 820, 12),
+    ('大阪名物 串カツ盛り合わせ', '料理', '皿', 980, 340, 20),
+    ('和牛ハラミ鉄板焼き', '料理', '皿', 1480, 620, 15),
+    ('特製出汁巻き玉子', '料理', '皿', 680, 190, 15),
+    ('厚手おしぼり（100本入）', '消耗品', '袋', 0, 650, 20),
 )
 
+# Realistic Osaka wholesale items with authentic unit prices (min, max)
 PURCHASE_ITEMS = {
-    '野菜・果物': ('玉ねぎ', 'キャベツ', 'レタス', 'トマト', 'じゃがいも'),
-    '鮮魚': ('真鯛', 'ぶり', 'サーモン', 'えび', 'まぐろ'),
-    '精肉': ('鶏もも肉', '豚バラ', '牛肩ロース', '鶏むね肉'),
-    '酒類・飲料': ('生ビール樽', '焼酎', '日本酒', 'ウーロン茶'),
-    '消耗品': ('おしぼり', '割り箸', '洗剤', 'ゴミ袋'),
+    '野菜・果物': (
+        ('泉州水なす（箱）', 1800, 2400),
+        ('九条ねぎ（1kg）', 680, 920),
+        ('淡路島産玉ねぎ（5kg）', 1200, 1650),
+        ('キャベツ（1玉）', 180, 280),
+        ('大葉・薬味セット', 550, 780),
+    ),
+    '鮮魚・海産': (
+        ('明石産 真鯛（尾）', 2400, 3200),
+        ('紀州産 本まぐろ赤身（柵）', 2800, 3600),
+        ('サーモンフィレ（kg）', 2200, 2900),
+        ('天然車えび（パック）', 1900, 2500),
+        ('ぶり切り身（kg）', 1600, 2200),
+    ),
+    '精肉': (
+        ('国産黒毛和牛バラ（kg）', 3600, 4400),
+        ('丹波地鶏もも肉（kg）', 1350, 1750),
+        ('国産豚バラ薄切り（kg）', 1150, 1480),
+        ('和牛ハラミ（kg）', 3900, 4800),
+    ),
+    '酒類・飲料': (
+        ('アサヒ生ビール樽 19L', 12400, 12800),
+        ('サントリー角瓶 4L', 6200, 6600),
+        ('黒霧島 1.8Lパック', 1680, 1820),
+        ('大阪地酒（呉春・秋鹿）', 2400, 2900),
+        ('ウーロン茶 2L×6本', 920, 1080),
+    ),
+    '消耗品・備品': (
+        ('厚手おしぼり（100本入）', 620, 720),
+        ('竹割り箸（500膳）', 1150, 1380),
+        ('厨房用中性洗剤 5L', 1480, 1750),
+        ('業務用ゴミ袋 45L（100枚）', 980, 1180),
+    ),
 }
 
 def months_before(first_of_month, months):
@@ -122,10 +200,19 @@ def months_before(first_of_month, months):
 
 
 EXPENSE_ITEMS = (
-    ('タクシー代', '深夜スタッフ送り'),
-    ('備品購入', 'グラス補充'),
-    ('クリーニング', '制服'),
-    ('修繕費', '厨房換気扇'),
+    ('タクシー代', '深夜スタッフ帰宅送り（難波→天王寺）', 'travel', '10'),
+    ('氷・炭酸水緊急補充', '近隣業務スーパー買出し', 'consumables', '8'),
+    ('制服クリーニング', 'ホール・キッチン制服', 'other', '10'),
+    ('厨房設備メンテナンス', '製氷機フィルター交換', 'repairs', '10'),
+    ('季節メニューPOP印刷', '店頭ポスター・差し替え', 'advertising', '10'),
+)
+
+DAILY_NOTES = (
+    '金曜満席・インバウンド団体2組来店',
+    '雨天のためランチ客足やや少なめ、ディナーで回復',
+    '周辺イベント開催で夕方以降キャッシュレス決済増加',
+    '歓送迎会コース予約3組（18名様）',
+    '平日通常営業・仕込み順調',
 )
 
 
@@ -163,17 +250,12 @@ class Command(BaseCommand):
             self.purge()
             return
 
-        random.seed(RANDOM_SEED)
         with transaction.atomic():
-            org = self.seed_organization()
-            branches = self.seed_branches(org)
-            accounts = self.seed_accounts(org, branches)
-            staff = self.seed_staff(branches)
-            self.link_staff_account(accounts, branches, staff)
-            suppliers = self.seed_suppliers(org)
-            self.seed_products_and_stock(org, branches, accounts)
-            self.seed_operations(branches, staff, suppliers, accounts, options['months'])
-            self.seed_attendance_and_wages(branches, staff, accounts)
+            branches, staff = self.seed_all(months=options['months'])
+            DemoState.objects.update_or_create(
+                key='default',
+                defaults={'last_reset_at': timezone.now(), 'last_reset_date': timezone.localdate()},
+            )
 
         self.stdout.write(self.style.SUCCESS(
             f'demo tenant "{DEMO_ORG_CODE}" ready: '
@@ -183,47 +265,115 @@ class Command(BaseCommand):
         ))
         self.stdout.write('demo logins: ' + ', '.join(f'{a}/{p}' for a, p, _, _, _ in DEMO_ACCOUNTS))
 
+    def seed_all(self, *, months=3):
+        random.seed(RANDOM_SEED)
+        org = self.seed_organization()
+        branches = self.seed_branches(org)
+        accounts = self.seed_accounts(org, branches)
+        staff = self.seed_staff(branches)
+        self.link_staff_account(accounts, branches, staff)
+        suppliers = self.seed_suppliers(org)
+        self.seed_products_and_stock(org, branches, accounts)
+        self.seed_operations(branches, staff, suppliers, accounts, months)
+        self.seed_bookkeeping_extras(branches, suppliers, accounts, months)
+        self.seed_billing(org, branches, accounts)
+        self.seed_attendance_and_wages(branches, staff, accounts)
+        return branches, staff
+
     # -- purge -------------------------------------------------------------
 
-    def purge(self):
+    def _purge_in_tx(self):
         org = Organization.objects.filter(code=DEMO_ORG_CODE).first()
         if not org:
-            self.stdout.write('nothing to purge — demo tenant does not exist.')
-            return
+            return None
         # Scoped by Organization, so this can never reach another tenant's
         # rows however many of them exist on the same database.
         branch_ids = list(org.branches.values_list('id', flat=True))
+        # Deleted explicitly, in dependency order, because several models hang
+        # off Branch / Campaign / Organization with on_delete=PROTECT and would
+        # otherwise block deletion with ProtectedError.
+        RiskEvent.objects.filter(organization=org).delete()
+        MilestoneClaim.objects.filter(customer__organization=org).delete()
+        CheckinMilestoneClaim.objects.filter(customer__organization=org).delete()
+        CheckInRecord.objects.filter(branch_id__in=branch_ids).delete()
+        SpendVerification.objects.filter(branch_id__in=branch_ids).delete()
+        Voucher.objects.filter(campaign__branch_id__in=branch_ids).delete()
+        LotteryDraw.objects.filter(campaign__branch_id__in=branch_ids).delete()
+        PointsLedger.objects.filter(customer__organization=org).delete()
+        RedemptionOption.objects.filter(campaign__branch_id__in=branch_ids).delete()
+        CheckinMilestone.objects.filter(campaign__branch_id__in=branch_ids).delete()
+        Milestone.objects.filter(campaign__branch_id__in=branch_ids).delete()
+        Prize.objects.filter(campaign__branch_id__in=branch_ids).delete()
+        Campaign.objects.filter(branch_id__in=branch_ids).delete()
+        Customer.objects.filter(organization=org).delete()
+        StaffPermission.objects.filter(user__organization=org).delete()
+
+        StockTransaction.objects.filter(branch_id__in=branch_ids).delete()
+        Stock.objects.filter(branch_id__in=branch_ids).delete()
+        Product.objects.filter(organization=org).delete()
+        InvoiceLine.objects.filter(invoice__organization=org).delete()
+        Invoice.objects.filter(organization=org).delete()
+        CreditCustomer.objects.filter(organization=org).delete()
+        SupplierMonthlyPayableOverride.objects.filter(supplier__organization=org).delete()
+        SupplierMonthlyPayment.objects.filter(supplier__organization=org).delete()
+        PurchaseItemSeed.objects.filter(branch_id__in=branch_ids).delete()
+        PurchaseRecord.objects.filter(branch_id__in=branch_ids).delete()
+        Supplier.objects.filter(organization=org).delete()
+        DailyReportHistory.objects.filter(branch_id__in=branch_ids).delete()
+        DailyReport.objects.filter(branch_id__in=branch_ids).delete()
+        CashRegisterDefaults.objects.filter(branch_id__in=branch_ids).delete()
+        MonthlyExpense.objects.filter(branch_id__in=branch_ids).delete()
+        MonthlyClosing.objects.filter(branch_id__in=branch_ids).delete()
+        AuditLog.objects.filter(organization=org).delete()
+        WageMonthlyClosing.objects.filter(branch_id__in=branch_ids).delete()
+        WageRule.objects.filter(employee__branch_id__in=branch_ids).delete()
+        AttendancePunch.objects.filter(branch_id__in=branch_ids).delete()
+        AttendanceCorrectionRequest.objects.filter(branch_id__in=branch_ids).delete()
+        ActualWorkRecord.objects.filter(branch_id__in=branch_ids).delete()
+        Shift.objects.filter(branch_id__in=branch_ids).delete()
+        ShiftTemplate.objects.filter(branch_id__in=branch_ids).delete()
+        SchedulePeriod.objects.filter(branch_id__in=branch_ids).delete()
+        StaffMember.objects.filter(branch_id__in=branch_ids).delete()
+        User.objects.filter(organization=org).delete()
+        # Branch.organization is on_delete=PROTECT, so branches must go before
+        # Organization.
+        Branch.objects.filter(organization=org).delete()
+        org.delete()
+        return len(branch_ids)
+
+    def purge(self):
         with transaction.atomic():
-            # Deleted explicitly, in dependency order, because several
-            # models hang off Branch with on_delete=PROTECT and would
-            # otherwise block the cascade from Organization.
-            StockTransaction.objects.filter(branch_id__in=branch_ids).delete()
-            Stock.objects.filter(branch_id__in=branch_ids).delete()
-            Product.objects.filter(organization=org).delete()
-            PurchaseRecord.objects.filter(branch_id__in=branch_ids).delete()
-            Supplier.objects.filter(organization=org).delete()
-            DailyReport.objects.filter(branch_id__in=branch_ids).delete()
-            WageMonthlyClosing.objects.filter(branch_id__in=branch_ids).delete()
-            AttendancePunch.objects.filter(branch_id__in=branch_ids).delete()
-            AttendanceCorrectionRequest.objects.filter(branch_id__in=branch_ids).delete()
-            ActualWorkRecord.objects.filter(branch_id__in=branch_ids).delete()
-            Shift.objects.filter(branch_id__in=branch_ids).delete()
-            SchedulePeriod.objects.filter(branch_id__in=branch_ids).delete()
-            StaffMember.objects.filter(branch_id__in=branch_ids).delete()
-            User.objects.filter(organization=org).delete()
-            # Branch.organization is on_delete=PROTECT, so the branches have
-            # to go before the Organization — deleting the tenant first
-            # raises ProtectedError instead of cascading.
-            Branch.objects.filter(organization=org).delete()
-            org.delete()
-        self.stdout.write(self.style.SUCCESS(f'purged demo tenant "{DEMO_ORG_CODE}" and {len(branch_ids)} branches.'))
+            count = self._purge_in_tx()
+        if count is None:
+            self.stdout.write('nothing to purge — demo tenant does not exist.')
+            return
+        self.stdout.write(self.style.SUCCESS(f'purged demo tenant "{DEMO_ORG_CODE}" and {count} branches.'))
 
     # -- build -------------------------------------------------------------
 
     def seed_organization(self):
         org, _ = Organization.objects.update_or_create(
             code=DEMO_ORG_CODE,
-            defaults={'name_zh': f'{DEMO_PREFIX} 演示餐饮集团', 'name_ja': f'{DEMO_PREFIX} デモ飲食グループ'},
+            defaults={
+                'name_zh': '大阪味彩餐饮集团',
+                'name_ja': '大阪味彩ダイニング',
+                'business_type': Organization.BusinessType.RESTAURANT,
+                'hidden_features': [],
+                'plan': Organization.Plan.MULTI_STORE,
+                'subscription_status': Organization.SubscriptionStatus.ACTIVE,
+                'postal_code': '542-0085',
+                'address': '大阪府大阪市中央区心斎橋筋1-6-12 味彩ビル2F',
+                'phone': '06-6211-8890',
+                'invoice_number': 'T5120001099812',
+                'representative': '代表取締役 佐藤 健一',
+                'bank_name': '三井住友銀行',
+                'bank_name_furigana': 'ミツイスミトモギンコウ',
+                'branch_name': '心斎橋支店',
+                'branch_name_furigana': 'シンサイバシシテン',
+                'account_type': '普通',
+                'account_number': '6482190',
+                'account_holder_furigana': 'カ）オオサカアジサイダイニング',
+            },
         )
         return org
 
@@ -265,33 +415,37 @@ class Command(BaseCommand):
             user.save()
             accounts[role if branch_index is None else f'{role}-{branch_index}'] = user
             if created:
-                self.stdout.write(f'  created demo account {username}')
+                if not getattr(self, '_quiet', False):
+                    self.stdout.write(f'  created demo account {username}')
         return accounts
 
     def seed_staff(self, branches):
-        """Every branch gets the full roster; the first branch's roster is the
-        one the demo script walks through."""
+        """Every Osaka branch gets its own natural Japanese staff roster."""
         by_branch = {}
         for branch in branches:
             members = []
-            for name, role, area, employment_type, rate, transport in DEMO_STAFF:
+            roster = DEMO_STAFF_BY_BRANCH.get(branch.code, DEMO_STAFF_BY_BRANCH['b1'])
+            for idx, (name, role, area, employment_type, rate, transport) in enumerate(roster, start=1):
                 member, _ = StaffMember.objects.update_or_create(
-                    branch=branch, name=f'{name}（{branch.code}）',
+                    branch=branch, name=name,
                     defaults={
                         'role': role, 'work_area': area, 'employment_type': employment_type,
                         'status': StaffMember.Status.ACTIVE,
-                        'hire_date': date.today() - timedelta(days=400),
-                        'phone': '090-0000-0000',
+                        'hire_date': date.today() - timedelta(days=360 + idx * 25),
+                        'phone': f'090-{branch.code[-1]}20{idx}-{1400 + idx * 17}',
+                        'weekly_hours_limit': (
+                            Decimal('28.0') if employment_type == StaffMember.EmploymentType.TEMPORARY else None
+                        ),
                     },
                 )
                 if rate:
                     WageRule.objects.update_or_create(
-                        employee=member, effective_from=date.today() - timedelta(days=400),
+                        employee=member, effective_from=date.today() - timedelta(days=360 + idx * 25),
                         defaults={
                             'hourly_rate': Decimal(rate),
                             'transportation_type': WageRule.TransportationType.MONTHLY,
                             'transportation_amount': Decimal(transport),
-                            'note': 'seed_customer_demo',
+                            'note': '通常時給・通勤定期支給',
                         },
                     )
                 members.append(member)
@@ -325,10 +479,24 @@ class Command(BaseCommand):
 
     def seed_suppliers(self, org):
         suppliers = []
-        for name, category, share in DEMO_SUPPLIERS:
+        for name, category, share, contact, phone, inv_no, tax_rate, bank in DEMO_SUPPLIERS:
+            b_name, b_kana, br_name, br_kana, acc_type, acc_no, holder_kana = bank
             supplier, _ = Supplier.objects.update_or_create(
                 organization=org, name=name,
-                defaults={'category': category, 'contact': '担当者', 'phone': '06-0000-0000'},
+                defaults={
+                    'category': category,
+                    'contact': contact,
+                    'phone': phone,
+                    'invoice_number': inv_no,
+                    'default_tax_rate': tax_rate,
+                    'bank_name': b_name,
+                    'bank_name_furigana': b_kana,
+                    'branch_name': br_name,
+                    'branch_name_furigana': br_kana,
+                    'account_type': acc_type,
+                    'account_number': acc_no,
+                    'account_holder_furigana': holder_kana,
+                },
             )
             suppliers.append((supplier, category, share))
         return suppliers
@@ -345,11 +513,9 @@ class Command(BaseCommand):
                 },
             )
             for branch in branches:
-                # One product is deliberately left BELOW its low-stock
-                # threshold at the first branch, so the demo has a real
-                # warning to show rather than an all-green screen nobody
-                # believes.
-                below = (branch is branches[0] and name.endswith('刺身盛り合わせ'))
+                # One signature dish is deliberately left BELOW its low-stock
+                # threshold at 心斎橋本店, so the demo shows a realistic alert.
+                below = (branch is branches[0] and 'お造り五種盛り' in name)
                 quantity = Decimal(threshold) * (Decimal('0.4') if below else Decimal('3'))
                 stock, created = Stock.objects.get_or_create(
                     branch=branch, product=product, defaults={'quantity': quantity},
@@ -360,7 +526,7 @@ class Command(BaseCommand):
                 StockTransaction.objects.get_or_create(
                     branch=branch, product=product,
                     transaction_type=StockTransaction.TransactionType.ADJUSTMENT_IN,
-                    note='seed_customer_demo',
+                    note='棚卸初期残高',
                     defaults={'quantity': quantity, 'operator': operator},
                 )
 
@@ -416,8 +582,16 @@ class Command(BaseCommand):
 
         expenses = []
         if random.random() < 0.35:
-            item, purpose = random.choice(EXPENSE_ITEMS)
-            expenses.append({'itemName': item, 'amount': int(random.uniform(1500, 9000)), 'purpose': purpose})
+            item, purpose, exp_cat, exp_tax = random.choice(EXPENSE_ITEMS)
+            expenses.append({
+                'itemName': item,
+                'amount': int(random.uniform(1500, 9000) // 100 * 100),
+                'purpose': purpose,
+                'category': exp_cat,
+                'taxRate': exp_tax,
+            })
+
+        day_note = DAILY_NOTES[day.day % len(DAILY_NOTES)] if day.weekday() in (4, 5) else ''
 
         DailyReport.objects.update_or_create(
             branch=branch, date=day,
@@ -431,23 +605,27 @@ class Command(BaseCommand):
                 'morning_group_count': max(1, int(customers * morning_share / 2.6)),
                 'payment_amounts': payment_amounts,
                 'expenses': expenses,
+                'note': day_note,
                 'updated_by': updated_by,
             },
         )
 
-        # Purchases land on ~3 days a week, like a real delivery schedule.
+        # Purchases land on ~3 days a week (Mon/Wed/Fri), like a real Osaka delivery schedule.
         if weekday in (0, 2, 4):
             for supplier, category, share in suppliers:
-                if random.random() > 0.75:
+                if random.random() > 0.72:
                     continue
-                item_name = random.choice(PURCHASE_ITEMS[category])
-                quantity = Decimal(random.randint(2, 18))
-                unit_price = Decimal(random.randint(220, 2600))
+                item_name, p_min, p_max = random.choice(PURCHASE_ITEMS[category])
+                quantity = Decimal(random.randint(1, 6) if p_max >= 5000 else random.randint(2, 12))
+                unit_price = Decimal(random.randint(p_min // 10, p_max // 10) * 10)
                 PurchaseRecord.objects.update_or_create(
                     branch=branch, date=day, supplier=supplier, item_name=item_name,
                     defaults={
-                        'quantity': quantity, 'unit_price': unit_price,
-                        'amount': quantity * unit_price, 'note': 'seed_customer_demo',
+                        'quantity': quantity,
+                        'unit_price': unit_price,
+                        'amount': quantity * unit_price,
+                        'tax_rate': supplier.default_tax_rate or '8',
+                        'note': '',
                     },
                 )
 
@@ -548,12 +726,218 @@ class Command(BaseCommand):
         ).delete()
         return templates
 
+    def seed_bookkeeping_extras(self, branches, suppliers, accounts, months):
+        """Enriches the Osaka demo group with realistic fixed expenses, cashless
+        fee rates, branch KPI targets, a closed prior month with accountant
+        handoff notes, one purchase return, one price-spike alert, and paid/unpaid
+        supplier statuses so every V2 screen tells a cohesive story."""
+        admin = accounts[User.Role.ADMIN]
+        today = timezone.localdate()
+        this_month = today.replace(day=1)
+        prev_month = months_before(this_month, 1)
+
+        # Cashless fee rates & Osaka store monthly revenue targets
+        targets_by_code = {'b1': Decimal('8500000'), 'b2': Decimal('6500000'), 'b3': Decimal('5200000')}
+        rents_by_code = {'b1': 420000, 'b2': 360000, 'b3': 310000}
+        utilities_by_code = {'b1': 115000, 'b2': 92000, 'b3': 78000}
+
+        for branch in branches:
+            PaymentMethodDef.objects.filter(branch=branch, code='creditCard').update(fee_rate=Decimal('3.24'))
+            PaymentMethodDef.objects.filter(branch=branch, code='paypay').update(fee_rate=Decimal('1.98'))
+            PaymentMethodDef.objects.filter(branch=branch, code='emoney').update(fee_rate=Decimal('3.00'))
+
+            branch.monthly_revenue_target = targets_by_code.get(branch.code, Decimal('5000000'))
+            branch.purchasing_ratio_alert_pct = Decimal('32.0')
+            branch.save(update_fields=['monthly_revenue_target', 'purchasing_ratio_alert_pct'])
+
+            # Recurring fixed expenses across seeded months
+            m_cursor = months_before(this_month, max(0, months - 1))
+            while m_cursor <= this_month:
+                for cat, name, amt, rate in (
+                    ('rent', '店舗家賃', rents_by_code.get(branch.code, 320000), '10'),
+                    ('utilities', '関西電力・大阪ガス・水道代', utilities_by_code.get(branch.code, 85000), '10'),
+                    ('telecom', 'USEN・POS・光回線通信費', 14800, '10'),
+                    ('outsourcing', '税理士顧問料（山田事務所）', 33000, '10'),
+                    ('insurance', '店舗総合保険（月払）', 8500, '0'),
+                ):
+                    MonthlyExpense.objects.update_or_create(
+                        branch=branch, month=m_cursor, category=cat, name=name,
+                        defaults={'amount': amt, 'tax_rate': rate, 'is_recurring': True, 'updated_by': admin},
+                    )
+                if m_cursor.month == 12:
+                    m_cursor = date(m_cursor.year + 1, 1, 1)
+                else:
+                    m_cursor = date(m_cursor.year, m_cursor.month + 1, 1)
+
+            # Close prior month with an authentic accountant handoff note
+            if months >= 2:
+                MonthlyClosing.objects.update_or_create(
+                    branch=branch, month=prev_month,
+                    defaults={
+                        'status': MonthlyClosing.Status.CLOSED,
+                        'closed_by': admin,
+                        'closed_at': timezone.now() - timedelta(days=2),
+                        'accountant_note': '先月分の売上・仕入・領収書突合完了。心斎橋店の製氷機メンテナンス費は修繕費として計上済みです。',
+                    },
+                )
+
+        if months >= 2 and not AuditLog.objects.filter(
+            organization=branches[0].organization, action='month.close', target_id=prev_month.strftime('%Y-%m'),
+        ).exists():
+            log_audit(
+                organization=branches[0].organization,
+                actor=admin,
+                action='month.close',
+                target_type='monthly_closing',
+                target_id=prev_month.strftime('%Y-%m'),
+                summary=f'{prev_month:%Y-%m} ({len(branches)}店舗) 月次締め確定',
+            )
+
+        # Current month realistic anomalies at 心斎橋本店 for Radar & Monthly Checklist
+        b0 = branches[0]
+        if suppliers:
+            s0 = suppliers[0][0]  # 黒門市場 青果卸
+            PurchaseRecord.objects.update_or_create(
+                branch=b0,
+                date=this_month + timedelta(days=min(4, max(0, today.day - 1))),
+                supplier=s0,
+                item_name='泉州水なす（傷み返品）',
+                defaults={
+                    'record_type': PurchaseRecord.RecordType.RETURN,
+                    'tax_rate': '8',
+                    'quantity': Decimal('2'),
+                    'unit_price': Decimal('2100'),
+                    'note': '検品時不良のため返品相殺',
+                },
+            )
+            earlier = max(this_month, today - timedelta(days=10))
+            if earlier < today:
+                PurchaseRecord.objects.update_or_create(
+                    branch=b0, date=earlier, supplier=s0, item_name='九条ねぎ（特選1kg）',
+                    defaults={'quantity': Decimal('4'), 'unit_price': Decimal('800'), 'tax_rate': '8', 'note': ''},
+                )
+                PurchaseRecord.objects.update_or_create(
+                    branch=b0, date=today, supplier=s0, item_name='九条ねぎ（特選1kg）',
+                    defaults={'quantity': Decimal('4'), 'unit_price': Decimal('1040'), 'tax_rate': '8', 'note': '天候不順により相場上昇'},
+                )
+            SupplierMonthlyPayment.objects.update_or_create(
+                supplier=s0, branch_scope=b0.id, month=this_month,
+                defaults={'paid': True, 'paid_date': today, 'note': '三井住友ネットバンクより振込済', 'updated_by': admin},
+            )
+
+        recent_dr = DailyReport.objects.filter(branch=b0, date__gte=this_month).order_by('-date').first()
+        if recent_dr:
+            exps = list(recent_dr.expenses or [])
+            if not any(e.get('itemName') == '店頭ランタン電球交換' for e in exps):
+                exps.append({
+                    'itemName': '店頭ランタン電球交換', 'amount': 2800,
+                    'purpose': '心斎橋入口照明（科目未選択例）', 'category': '', 'taxRate': '10',
+                })
+                recent_dr.expenses = exps
+                recent_dr.save(update_fields=['expenses'])
+
+    def seed_billing(self, org, branches, accounts):
+        """Seed realistic Osaka corporate credit customers & Qualified Invoices
+        (1 paid, 1 issued/unpaid this month, 1 slightly overdue so Dashboard
+        Radar and Billing reconciliation both showcase live states)."""
+        today = date.today()
+        this_month = today.replace(day=1)
+        prev_month = months_before(this_month, 1)
+        admin = accounts.get(User.Role.ADMIN)
+        b0 = branches[0]
+        b1 = branches[1] if len(branches) > 1 else b0
+
+        customer_specs = (
+            (
+                '株式会社関西商事', CreditCustomer.Honorific.ONCHU, '総務部 田中 誠',
+                '06-6201-4410', 'keiri@kansai-shoji.example.jp', '541-0041',
+                '大阪府大阪市中央区北浜2-3-8 関西ビル5F', '月末締め・翌月末振込',
+            ),
+            (
+                '大阪トラベルサービス株式会社', CreditCustomer.Honorific.ONCHU, '手配課 鈴木 由美',
+                '06-6345-8920', 'booking@osaka-travel.example.jp', '530-0001',
+                '大阪府大阪市北区梅田1-11-4 大阪駅前第4ビル12F', '月末締め・翌月20日振込',
+            ),
+            (
+                '心斎橋法律会計事務所', CreditCustomer.Honorific.ONCHU, '事務長 中川 健',
+                '06-6241-5502', 'office@shinsaibashi-law.example.jp', '542-0081',
+                '大阪府大阪市中央区南船場3-9-10', '月末締め・翌月末振込',
+            ),
+        )
+        customers = []
+        for name, honorific, contact, phone, email, postal, addr, terms in customer_specs:
+            cust, _ = CreditCustomer.objects.update_or_create(
+                organization=org, name=name,
+                defaults={
+                    'honorific': honorific, 'contact_name': contact, 'phone': phone,
+                    'email': email, 'postal_code': postal, 'address': addr,
+                    'payment_terms': terms, 'active': True,
+                },
+            )
+            customers.append(cust)
+
+        ym_cur = this_month.strftime('%Y%m')
+        ym_prev = prev_month.strftime('%Y%m')
+
+        invoice_specs = (
+            # 1) Paid invoice (demonstrates Receipt PDF & accounting CSV collection)
+            (
+                f'INV-{ym_prev}-001', b0, customers[0],
+                f'{prev_month.month}月度 接待・宴会ご飲食代',
+                prev_month + timedelta(days=24), this_month + timedelta(days=10),
+                Invoice.Status.PAID, this_month + timedelta(days=5), 'お食事・ご宴会代として',
+                (
+                    (prev_month + timedelta(days=12), '黒毛和牛会席コース（8名様・飲放付）', Decimal('8'), '名', Decimal('7500'), '10'),
+                    (prev_month + timedelta(days=20), 'お土産折詰弁当（軽減税率対象）', Decimal('6'), '折', Decimal('2200'), '8'),
+                ),
+            ),
+            # 2) Issued (unpaid, upcoming) invoice this month
+            (
+                f'INV-{ym_cur}-001', b0, customers[1],
+                f'{this_month.month}月度 団体様ご飲食掛売上',
+                max(this_month, today - timedelta(days=3)), today + timedelta(days=20),
+                Invoice.Status.ISSUED, None, '団体ご飲食代として',
+                (
+                    (max(this_month, today - timedelta(days=6)), '大阪名物ランチ御膳（団体18名様）', Decimal('18'), '名', Decimal('2400'), '10'),
+                    (max(this_month, today - timedelta(days=6)), 'ソフトドリンク・生ビール追加分', Decimal('1'), '式', Decimal('11600'), '10'),
+                ),
+            ),
+            # 3) Overdue invoice (lights up Bento Dashboard Action Radar)
+            (
+                f'INV-{ym_prev}-002', b1, customers[2],
+                f'{prev_month.month}月度 懇親会ご飲食代',
+                prev_month + timedelta(days=18), today - timedelta(days=5),
+                Invoice.Status.ISSUED, None, '懇親会ご飲食代として',
+                (
+                    (prev_month + timedelta(days=18), '旬彩お造り＆串カツ特別コース（10名様）', Decimal('10'), '名', Decimal('6200'), '10'),
+                ),
+            ),
+        )
+
+        for inv_no, br, cust, subj, issue_dt, due_dt, st, paid_dt, purpose, lines in invoice_specs:
+            inv, _ = Invoice.objects.update_or_create(
+                organization=org, invoice_number=inv_no,
+                defaults={
+                    'branch': br, 'customer': cust, 'subject': subj,
+                    'issue_date': issue_dt, 'due_date': due_dt,
+                    'status': st, 'paid_date': paid_dt,
+                    'receipt_purpose': purpose, 'created_by': admin,
+                },
+            )
+            inv.lines.all().delete()
+            for sort_idx, (svc_dt, desc, qty, unit, price, tax_rate) in enumerate(lines, start=1):
+                InvoiceLine.objects.create(
+                    invoice=inv, sort_order=sort_idx, service_date=svc_dt,
+                    description=desc, quantity=qty, unit=unit, unit_price=price, tax_rate=tax_rate,
+                )
+            inv.recalculate_totals()
+
     def _seed_attendance_day(self, branch, member, shift, day, today, admin):
         # Deterministic "exceptions" so the demo always has the same story
         # to tell: a late arrival, an absence, and today's day still open.
-        is_late = (day.day % 6 == 3)
-        is_absent = (day.day % 9 == 5)
         is_today = (day == today)
+        is_late = (day.day % 6 == 3)
+        is_absent = (day.day % 9 == 5) and not is_today
 
         if is_absent:
             record, _ = ActualWorkRecord.objects.update_or_create(
@@ -629,3 +1013,27 @@ class Command(BaseCommand):
                 'reason': '退勤打刻を忘れました。実際は22:00に退店しています。',
             },
         )
+
+
+def reset_demo_tenant(*, months: int = 3, quiet: bool = True, use_lock: bool = True) -> dict:
+    """Atomically purges and rebuilds the isolated `demo-showcase` tenant in a
+    single database transaction (if anything fails mid-reset, the whole reset
+    rolls back cleanly). Serialized across workers via MySQL advisory lock when
+    `use_lock=True`. Never prints credentials to stdout when `quiet=True`."""
+    cmd = Command()
+    cmd._quiet = quiet
+
+    def _run():
+        with transaction.atomic():
+            cmd._purge_in_tx()
+            branches, staff = cmd.seed_all(months=months)
+        return {
+            'branches': len(branches),
+            'staff': sum(len(v) for v in staff.values()),
+        }
+
+    if use_lock:
+        with demo_reset_lock():
+            return _run()
+    return _run()
+

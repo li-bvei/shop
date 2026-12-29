@@ -1,11 +1,88 @@
 # shop 当前进度
 
-最后更新：2026-12-27（京都爱电王批量操作，已部署并导入数据；请在每次工作结束时更新）
+最后更新：2026-12-29（完成 `12_REVIEW_2026-12-29.md` 全部上线前修复与店主定稿需求：B1～B4 阻断项、A1 演示店离开/跨日自动还原与积分卡清理修复、A2 五项模块开关与默认关闭月报工资总额、A3 税率可空/不猜测/公司级总开关、C1～C12 与 D1～D7 全部落库并通过后端 718/718 + 前端 40/40 单测与构建；未提交未部署，等待确认；请在每次工作结束时更新）
 
 ## 当前分支
 `main`（最近提交 2026-12-27：京都爱电王批量操作，已推送并部署 `bf949f7`）
 
 ## 最近完成
+- 12-29 按 `docs/ai-handoff/12_REVIEW_2026-12-29.md` 完成全部修复与定稿需求（未提交/未部署，新增 2 个 migration：`organizations 0010_a2_default_switches`、`organizations 0011_demostate_demosession`，同步调整未提交的 `purchasing 0009`、`dashboard 0001`、`billing 0001` 默认税率为空 `''`）：
+  - **阻断项 B1～B4**：
+    - B1：转义 `zh.ts`/`ja.ts` 全部 6 处未转义 `@` 为 `{'@'}`，修复生产构建后 `/register` 白屏；新增 `tests/i18nCompile.test.ts` 用 `@intlify/message-compiler` 编译全量中/日文词条并校验键一致性
+    - B2：补齐月次締め锁定的 4 处绕过口（日报改日期移出/移入已锁月、月度固定费改月份、供应商月度应付款手动覆盖、请求书新增/编辑/删除/发行/收款），统一返回 403 `month-closed`
+    - B3：统一供应商付款状态单一数据源（按分店存储，全店视图按“全部有欠款分店均已付”实时推导），消除单店/全店/对账单/转账 CSV 分裂
+    - B4：`docker-compose.yml` 健康检查改为读取 `ALLOWED_HOSTS` 首域名发 `Host` 头；`deploy.sh` 忽略未跟踪备份文件、支持 `SKIP_BUILD=1` 并在健康检查携带 `Host` 头
+    - B5 提醒：线上执行 `migrate` 前需先在生产 MySQL 运行一次只读 SQL 检查是否存在重复非空 `jan_code`
+  - **A1 公共演示店自动还原 + 清理修复**：
+    - `seed_customer_demo.py` 修复 `purge()` 先按依赖顺序清理全部 `promotions` 表再删分店与企业（消除 `ProtectedError`），并将清理+重建合入单一 `transaction.atomic()` + MySQL `GET_LOCK` 并发锁，Web 触发时静默不打印账号密码
+    - 新增 `DemoState` / `DemoSession` 模型与 `organizations/demo_session.py`、`POST /api/public/demo-leave/`：游客点击退出登录、关闭标签页（`pagehide` 60 秒宽限，正常刷新不误杀）、连续 30 分钟无操作或跨日本自然日且无人在线时，下一位访客进入自动还原演示数据；多人同时在线不互踢；失效会话返回 401 `demo-session-expired` 并提示「演示已还原，请重新进入」
+  - **A2 模块化开关（库存 / 出勤 / 工资总额 / 税率）**：
+    - `FEATURE_REGISTRY` 新增 `attendance`（与 `scheduling` 独立拆开，允许开排班关出勤）、`wages_total`（新建与现有非演示企业默认关闭，关闭时 API 与税理士 ZIP 均不返回工资总额）、`tax`（公司级税率与发票号总开关，取代单店 `enable_tax_invoice`）
+    - 关闭 `inventory` 时商品管理同步隐藏低库存阈值；关闭 `attendance` 时排班页隐藏考勤规则与生成实绩按钮；设置页在「关出勤但开工资」时弹出提示
+  - **A3 税率可不填、不猜测与税率开关**：
+    - 供应商默认税率、进货、月度固定费、请求书明细、日报经费的税率均改为可选且默认空 `''`；请求书合计不再将空税率偷偷归入 10%；月报税率汇总新增 `unspecified`（未填写/未入力）；会计软件 CSV 遇到空税率或关闭 `tax` 开关时税区分列留空（不猜测 8%/10%）；全站表单、表格、PDF、CSV 模板、月末自检全面联动 `tax` 开关
+  - **C1～C12 & D1～D7 全部修完**：
+    - 转账 CSV 按钮改名为「转账一览 CSV / 振込一覧 CSV」，CP932 编码出现简体字替换时返回 `X-Encoding-Lossy: 1` 头并前端提示建议用 UTF-8
+    - 请求书已入账不可编辑、仅草稿可删除、全操作写 `AuditLog`、唯一键/外键冲突转友好 400 错误
+    - `EnforceReadOnlyRolesAndSubscription` 补齐至所有自定义 `permission_classes` 视图（`IsAdminRole`、`OrganizationView`、`scheduling`、`wages`、`promotions`）；`WagesView` 与 `wages/views.py` 补齐税理士全店只读与分店切换并隐藏写操作
+    - 修复排班页与月报页 375px 手机横向溢出、供应商/请求书 1360px 操作列遮挡状态列、排班表主题 B PDF「出勤日数」列宽裁剪及进货/供应商 PDF 印鉴栏孤立翻页
+    - `PublicRegistrationView` 改为先判 IP 限流再计全局额度并校验非字符串输入；`OrganizationScopedJWTAuthentication` 对无 `tv` 旧 token 视作版本 1，`VersionedTokenRefreshView` 刷新时同样校验 `token_version`/`demo_sid`；本人改密后自动签发新 token 避免立刻被踢；`AppShell.vue` 补齐 `billing` 顶栏标题；日报 PDF 费用表头改用正式列名
+  - **全量验证**：后端 **718/718** 全绿（含新增 `organizations.tests_review_2026_12_29` 12 项与 `dashboard.tests_bookkeeping` 7 项）；前端 `vue-tsc`、`oxlint`、`eslint`、`vite build` + **40/40** Node 单测（含 `test:i18n`）全绿；本地 MySQL 已完成迁移与大阪演示数据重建
+- 12-29 V3 商业级体验与专业单据大改版（未提交/未部署，新增 3 个 migration：`organizations 0009`、`billing 0001`、`staff 0005`）：
+  - **统一曜石青绿 Bento 指挥舱 + 原地切换门店 + 月次締め收口到抽屉**：
+    - 重写 `DashboardView.vue` 并扩展 `DashboardSummaryView` 支持 `?branch=<id>`：顶部新增「全店合计 / 各门店」胶囊切换条；上半区将主卡与右侧「实时经营雷达」统一为深曜石指挥舱视觉语言（配青绿发光环形月度目标进度盘），消除黑卡与白卡并排割裂感；下半区 14 日趋势折线与门店排名榜统一青绿数据色与圆角体系；点击门店榜不再意外跳转到日报，改为原地切换/取消该门店的看板聚焦视图（带「查看中」高亮与「返回全店」按钮）
+    - 从 `MonthlyAnalysisView.vue` 页面中部移除厚重的 `MonthlyClosingPanel`，改为页头极简 `🔒` 状态标识，并将「1. 月末自检 → 2. 会计仕訳 CSV / 资料包 ZIP → 3. 锁定本月（月次締め）与税理士交接备注」统一收纳进右侧抽屉 `AccountingExportDialog.vue`
+  - **开票方信息 + Eco-Print 双主题省墨商业级 PDF 体系**：
+    - `Organization` 新增 13 个开票方抬头与收款账户字段（邮编、地址、电话、适格请求书发行番号 `T+13`、负责人、收款银行/支行/假名/账号/户名假名、电子角印 `stamp_url`），`SettingsV2Panels.vue` 新增编辑与电子角印 PNG 上传卡片
+    - `pdfExport.ts` 升级为 **Eco-Print 省墨双主题引擎**（默认 2.5x 彩色无损 PNG、12mm 安全边距、纯白 `#FFFFFF` 底色零深色色块填充、全站日期与 `(曜日)` 强制 `white-space: nowrap` 彻底杜绝跨行、统一 `承認 / 確認 / 担当` 三联白底印鉴栏）
+    - **主题 A（现代极简 SaaS 省墨风 · 青绿 `#0D9488`）**：覆盖《御 請 求 書》/《領 収 書》（`invoicePdf.ts`）、营业日报（`DailyReportView.vue`）、月报/年报（`analysisReport.ts`）、仕入先支払一覧表（`SuppliersView.vue`，顶置 3 汇总卡 + 4 行显式银行/支行/账号/户名假名）、仕入明細書（`PurchasingView.vue`，含 10%/8% 税率内译）
+    - **主题 B（温暖餐饮实体店省墨风 · 暖棕 `#5C4033` + 橄榄绿 `#556B2F` + 砖红 `#C2410C`）**：专用于排班表 PDF（`SchedulingView.vue`，居中双横线 + 纯线条角饰 SVG + 双栏门店/负责人卡片 + 含出勤日数/合计时间与当日出勤人数底行 + 班次凡例与备考栏 + 三联印鉴框）
+  - **挂账客户与日本适格请求书（`適格請求書`）/ 领收书（`領収書`）模块（`billing`）**：
+    - 新增 `billing` 应用（`CreditCustomer`、`Invoice`、`InvoiceLine`）并纳入两层模块化自选（`'billing'`）；支持内税 10%/8% 税率明细自动拆算、自动编号（`INV-YYYYMM-NNN`）、草稿 → 已发行 → 已收款流转、与日报挂账额（`onCredit`）月度对账、逾期应收接入首页 Bento 雷达、已收款自动写入 freee/MF/弥生会计 CSV（`普通預金 / 売掛金`）
+    - 新增 `BillingView.vue` 与 `invoicePdf.ts`：290 dpi A4 商业级《御 請 求 書》（含 T 番号、10%/8% 税率小计、4 行收款账户与假名、电子角印）与《領 収 書》（含 ¥50,000+ 収入印紙框与但书）
+  - **适老化大团队排班矩阵 + 手机端我的班表 + 轻量化出勤核对（零打卡台冲突）**：
+    - `SchedulingView.vue`：面向年长店长重新设计顶部大号操控台（`◀ 上月 / 2026年12月 / 下月 ▶`、`按周排班 / 上半月 / 下半月 / 整月总览` 高对比实心胶囊切换、按周时直显 `第N周：M/D(月)～M/D(日)` 与复制上周按钮、大号印章式选班条 + 实时文字指引）；矩阵转置为「员工为行（左侧冻结）× 日期为列」，表头清晰标出 `月/日` 与蓝/红彩色星期胶囊，第二行**固定置顶「当日出勤人数」醒目汇总行**（总人数胶囊 + 午/晚人数，点击直开当日 24 小时甘特时间轴抽屉），支持大厅/厨房人数标签筛选、鼠标横向拖拽连涂、一键采纳员工希望、员工周工时上限预警（`StaffMember.weekly_hours_limit`）与主题 B 排班表 PDF
+    - `MyShiftsView.vue`：重做手机优先界面（下一班次主卡、月度出勤天数/总工时、周一至周日可视化月历 + 班次卡片、一键导出 `.ics` 到手机日历）
+    - `AttendanceView.vue`：默认改为「按员工月度汇总」视图（1 人 1 行、点击展开逐日明细、按人一键批量确认），支持切换逐日明细表并内置「修正出勤记录」弹窗（兼容门店现有实体打卡机，不做冲突的固定打卡台）
+  - **日报录入页面轻焕新（方案 2 · 单页零重新培训）**：重写 `DailyReportForm.vue` 排版布局，顶部新增 4 格实时总览条（总营业额与客单价 / 现金营业额 / 现金结余 / 钱箱实盘状态），保留原有单页顺序与键盘 Tab 录入流，将中段调整为等高「左：支付方式 × 右：钱箱盘点」双栏（完整保留默认备用枚数、实时备用金额、备用金合计、基准备用金编辑、前日差额结转与本日增减，放大字号并增加纸币/硬币分隔线），经费支出独立为全宽单行表格消除折行，底部升级为呼应首页看板的深曜石实时结算条
+  - **大阪真实演示数据与多角色一键演示升级**：`seed_customer_demo.py` 改为以大阪为中心的「大阪味彩餐饮集团 / 大阪味彩ダイニング」（心斋桥本店 / 难波道顿堀店 / 梅田茶屋町店、18 名独立员工、黑门/木津/鹤桥等 5 家大阪市场供应商，去除所有出戏的 `DEMO` 前缀），并补齐大阪开票方抬头、3 家大阪法人挂账客户与 3 张示范请求书（已收/未收/逾期各 1 张）及临时工 28h 周上限；登录页一键演示与 `/api/public/demo-login/` 支持在「总店管理员 / 分店店长 / 员工视角 / 税理士」4 种演示身份间自由选择进入
+  - **全量验证**：
+    - 后端：全库 **706/706 项 Django 测试全绿**（含 `billing`、`organizations`、`dashboard`、`scheduling`、`staff`、`wages` 等全部模块）；`makemigrations --check --dry-run` 与 `manage.py check` 零告警；本地 MySQL 已完成 3 个新 migration 迁移并重建大阪演示数据
+    - 前端：`vue-tsc --build`、`oxlint`（144 文件 0 警告 0 错误）、`eslint`、`vite build` + 6 组 Node 单测 **37/37 项全绿**；中/日文 i18n 全量扫描零缺失
+- 12-28 V2 阶段 1～4：两层模块化 + 税理士协同闭环 + 经营雷达/安全加固 + 商业化增长/零成本运维（未提交/未部署，新增 6 个 migration：`accounts 0006`、`branches 0004`、`dailyreports 0005`、`dashboard 0002`、`inventory 0002`、`organizations 0008`）：
+  - **阶段 1（两层模块化 + 手机端补齐 + 1.7G 运维基座）**：
+    - 两层模块化：`/register` 申请页新增「纯记账精简版 / 餐饮标准版 / 零售商品版」预设与模块勾选（`RegistrationRequest.requested_features`，审批弹窗自动回填）；租户管理员在「设置」页可自主隐藏暂不需要的模块（`Organization.hidden_features`）并按门店开关日报区块（`enable_morning_split`、`enable_cash_register_count`、`enable_tax_invoice`、`enable_report_note`）
+    - 手机端与 PWA：`DailyReportMobileForm` 补齐费用科目/税率/当日备注，`PurchaseEntryFields` 补齐退货与税率；新增 `public/manifest.webmanifest` 与 PWA meta
+    - 零成本运维：`docker-compose.yml` 调优 MySQL（`innodb_buffer_pool_size=256M`、`performance_schema=OFF`、`max_connections=60`）、端口改为 `127.0.0.1:8082:80`、新增 `/api/health/` 健康检查；后端 Dockerfile 增 `--max-requests 500` 防内存慢泄漏；前端 Dockerfile 升 `node:22-slim`；重写安全版 `deploy.sh`（去掉 `git reset --hard`，改 `--ff-only` + 迁移前自动备份 + 健康检查）；新增 `scripts/backup_db.sh`
+  - **阶段 2（税理士协同与月次締め闭环）**：
+    - `User.Role.ACCOUNTANT` 税理士全店只读角色：可查全店日报/进货/供应商/月报、下载会计 CSV 与 ZIP，服务端统一权限 `EnforceReadOnlyRolesAndSubscription` 拦截全部业务写操作（403 `accountant-read-only`）；顶部常驻只读提示条
+    - 月次締め（`dashboard.MonthlyClosing` + `/api/dashboard/monthly-closing/`）：支持锁定/带原因重开月份、填写税理士交接备注；锁定时服务端阻止该月日报/进货/固定费的增删改（403 `month-closed`），重开写入审计日志
+    - 月结自动体检（`/api/dashboard/monthly-checklist/`）：自动扫描漏报日期、缺インボイス番号供应商、未分类经费、收银台差额日报与未付供应商
+    - 一键税理士交付包 ZIP（`/api/dashboard/accountant-pack/`）与全量数据备份 ZIP（`/api/dashboard/tenant-export/`），全部内存打包零磁盘占用
+  - **阶段 3（经营雷达 + 全银协振込 CSV + 安全与数据一致性加固）**：
+    - 经营雷达（`/api/dashboard/radar/` + `DashboardRadarCard.vue`）：聚合昨日漏报门店、未付供应商、单价暴涨 ≥15%、低库存、待审考勤修正，以及按门店设置的月度营业额目标进度与进货率超标预警
+    - 全银协振込 CSV（`/api/suppliers/zenginkyo/`）与供应商 PDF 合计行 + インボイス编号显示
+    - 服务端原子写 `DailyReportHistory`（前端不再二次 POST）；新增 `AuditLog` 与 `/api/audit-logs/`（设置页可查看审计抽屉）；新增 `User.token_version` 实现改密/重置密码即刻吊销旧 JWT；修复 MySQL `Product.jan_code` 空字符串唯一约束（`'' -> NULL` 数据迁移 + 无条件唯一索引）；`common/features.py` 改进程内 15 秒 TTL 缓存（零额外 MySQL 缓存表查询）
+  - **阶段 4（商业化增长与极速落地）**：
+    - 登录页新增「一键体验演示店铺」（`/api/public/demo-login/`，仅在 `demo-showcase` 租户存在时可用）；升级 `seed_customer_demo` 修复每月 5/14/23 日全员缺勤导致的测试抖动并预置固定费、インボイス、手续费与月目标
+    - 首页 5 步新手开店引导（`/api/dashboard/onboarding-status/`）；租户订阅模型（`plan`、`subscription_status`、`expires_at`）支持到期软降级为只读（`readonly_expired`，仍可查历史与全量导出）及平台管理页订阅配置弹窗
+    - 供应商 & 商品 CSV 批量导入（`POST /api/suppliers/bulk_import/`、`POST /api/products/bulk_import/`，含模板下载、校验预览与重复跳过）；同步更新双语操作指南（含税理士角色可见章节）
+  - **全量验证**：
+    - 后端：`dashboard`（含新增 `tests_v2_features` 与 `tests_bookkeeping`）+ `purchasing` + `dailyreports` + `paymentmethods` + `inventory` + `organizations`（含 `tests_demo_seed` 39 项与 `tests_registration`）+ `accounts` + `branches` 共 **309/309 项全绿**；`makemigrations --check --dry-run` 与 `manage.py check` 零告警
+    - 前端：`vue-tsc --build`、`oxlint`、`eslint`、`vite build` + 6 组 Node 单测共 **37/37 项全绿**
+- 12-28 切片 2～5：日本店铺记账核心闭环 + 零成本性能优化（未提交/未部署，新增 3 个 migration：`dashboard 0001`、`purchasing 0009`、`paymentmethods 0004`）：
+  - **切片 2（月度固定费用 + 简易损益 P&L）**：新增 `dashboard.MonthlyExpense` 模型与 `/api/monthly-expenses/`（含 `copy_previous` 一键复制上月固定项，幂等去重）；月报/年报新增固定费、无现金手续费、可选含/不含已确认工资的估算营业利润，并同步进入 PDF / 打印 / Excel；前端新增 `MonthlyExpensesDrawer.vue` 与 P&L 卡片
+  - **切片 3（费用科目 + 10%/8% 税率 + インボイス + 进货退货）**：新增公共科目与税率词表 `common/accounting.py`（14 项日本标准勘定科目 + 10%/8% 軽減/非課税）；日报报销明细支持选科目与税率并随联想自动带入；供应商新增 `invoice_number`（校验 `T+13位`）与 `default_tax_rate`；进货新增 `record_type`（`purchase` / `return`，退货自动按负金额入账，禁止负数数量/单价）与 `tax_rate`（自动跟随供应商默认税率）；月报新增费用科目汇总与税率支出汇总
+  - **切片 4（日本主流会计软件 CSV 导出）**：新增 `dashboard/accounting_export.py` 与 `GET /api/dashboard/accounting-export/?month=YYYY-MM&software=freee|mf|yayoi&encoding=utf8|sjis`，支持导出 **freee 会計**、**Money Forward クラウド**（UTF-8 BOM）及 **弥生会計 25 列**（Shift-JIS CP932）仕訳 CSV（涵盖日次売上、日报经费、进货/退货与インボイス编号、月度固定费）；前端新增 `AccountingExportDialog.vue`
+  - **切片 5（应付付款核销 + 无现金手续费 + 零成本性能优化）**：新增 `SupplierMonthlyPayment` 与 `PATCH /api/suppliers/<id>/payment-status/`，供应商页支持一键标记已付/未付并记录付款日；`PaymentMethodDef` 新增 `fee_rate`（设置页可编辑，现金锁定 0%），月报/年报自动估算无现金手续费；性能优化：`DashboardSummaryView` 32+ 条循环 SQL 合并为单条 `GROUP BY`、`expense_suggestions` 限定 180 天且不再全表扫 `DailyReportHistory`、`DailyReportSerializer.get_cash_remaining` 消除 N+1、`_branch_comparison` 改数据库层聚合
+  - 验证：后端 `dashboard`（含新增 7 项 `tests_bookkeeping`）+ `purchasing` + `dailyreports` + `paymentmethods` + `organizations` + `accounts` + `branches` 共 249 项测试全绿；前端 `type-check` / `oxlint` / `eslint` / `build-only` + 全部 6 组 Node 单测（37 项）全绿
+- 12-28 切片 1：店铺自助注册 + 平台后台审批 + 去原店默认值（未提交/未部署，有 1 个 migration：`organizations 0007`）：
+  - 公开自助申请页 `/register`（登录页下方增加入口），支持填写店铺名（单语自动同步双语）、行业类型（餐饮/零售/服务/其他）、首店名、联系人与联系方式、期望登录账号与强密码（服务端 `validate_new_password` 校验并立即哈希保存，不存明文）；接口 `POST /api/public/register/` 带 IP（10/h）和全局（100/h）双重限流
+  - 登录页状态反馈：未审批/已驳回的申请人用自己填写的账号和正确密码尝试登录时，会明确提示「审核中」或「未通过」（密码不匹配时不泄露任何申请状态）
+  - 平台后台审批：`/platform/overview` 顶部新增待审批提醒条；`/platform/manage` 新增「入驻审批」Tab（`PlatformRegistrationsPanel.vue`），支持按状态筛选、一键审批（可调整名称并勾选该店开通的功能模块，原子创建企业 + 首店 + 管理员 + 语言偏好）或填写备注驳回；接口 `/api/platform/registrations/`、`approve/`、`reject/`
+  - 去原店默认值：`Organization` 新增 `business_type`，通过自助注册开通的新店铺及其后续新增分店自动使用通用日本支付方式（去掉大阪券、微信支付），`CashRegisterDefaults.expected_total` 默认 `0` 而非 `130000`；现有老企业与历史导入脚本完全保持兼容
+  - 顺手新增 `store-admin-frontend/public/robots.txt` 禁止搜索引擎抓取 `/lottery`、`/platform`、`/admin`、`/api`
+  - 验证：后端 `organizations.tests_registration` + `organizations.tests` + `tests_tenant_isolation` + `accounts` + `branches` + `paymentmethods` + `dailyreports` 共 173 项全绿；前端 `type-check` / `oxlint` / `eslint` / `build-only` 全绿
 - 12-27 `/lottery` 京都爱电王改为批量操作（已提交、已部署），有 1 个 migration（`lottery 0005`）：
   - 「新抽选」：日期＋商品＋名单一次保存，名单默认按上一次全部勾好；「修改名单和商品」用同一页。京都不再有「记一条」
   - 「登记抽中的人」：先点商品再点人，点姓名选中他的全部号码；页面、Excel、PDF 都显示抽中的商品和各商品合计
@@ -35,7 +112,8 @@
 - 11-01 六项批次：会计金额格式、月报/年报打印、出勤重构、手机端、演示租户、系统内指南
 
 ## 未提交的内容
-无
+- 12-28～12-29 切片 1～5 + V2 阶段 1～4 + V3 商业级改版 + `12_REVIEW_2026-12-29.md` 全部修复（待用户确认后提交并部署；共 15 个新 migration：`organizations 0007/0008/0009/0010/0011`、`dashboard 0001/0002`、`purchasing 0009`、`paymentmethods 0004`、`accounts 0006`、`branches 0004`、`dailyreports 0005`、`inventory 0002`、`billing 0001`、`staff 0005`）
+- 上线迁移前检查（B5）：生产环境执行 `migrate` 前先查 `SELECT organization_id, jan_code, COUNT(*) FROM inventory_product WHERE jan_code IS NOT NULL AND jan_code != '' GROUP BY organization_id, jan_code HAVING COUNT(*) > 1;` 确认无重复条码；首次更新线上演示数据时先执行 `seed_customer_demo --purge --confirm` 再 `seed_customer_demo --confirm`（C12）
 
 ## 部署状态
 - 线上 = `bf949f7`（2026-12-27 部署，已应用 `lottery 0005`；外网检查正常）
@@ -46,4 +124,4 @@
 - `/lottery`：抽奖数据已于 2026-12-26 从本地库复制到线上（大饼 1226、京都 114，逐表校验一致），以后以线上为准，两边不同步；线上口令已设（名字「我」）。再加人或改口令：
   `docker compose exec backend python manage.py lottery_passcode <名字>`
 - 前端审计的问题已全部处理并提交
-- `seed_customer_demo` 每月 5／14／23 日全员缺勤，导致 `tests_demo_seed` 当天失败（待修）
+- `seed_customer_demo` 每月 5／14／23 日全员缺勤导致的测试抖动已在 12-28 V2 阶段 4 修复（改为排除当日，`tests_demo_seed` 39/39 全绿）

@@ -26,8 +26,9 @@
  */
 import { formatAccountingCurrency, formatAccountingNumber } from '@/utils/format'
 import {
-  REPORT_PDF_TEXT, buildReportContinuationHeader, buildReportHeader, el,
+  ECO_THEME_A, REPORT_PDF_TEXT, buildApprovalStampBar, buildReportContinuationHeader, buildReportHeader, el,
   estimateUnshrunkHeightPx, reportAmountCell, reportHeaderCell, reportSectionTitle, reportTextCell,
+  type DocumentIssuerMeta,
 } from '@/utils/pdfExport'
 
 /** A4 at 96dpi is ~794px wide — the same convention as the daily report and
@@ -39,11 +40,9 @@ export const ANALYSIS_REPORT_PAGE_WIDTH_PX = 794
  * numeric treatment, so a row's shape alone determines its formatting —
  * a call site can't accidentally left-align one month's revenue. */
 export type AnalysisReportCell =
-  | { kind: 'text'; text: string; bold?: boolean }
+  | { kind: 'text'; text: string; bold?: boolean; nowrap?: boolean }
   | { kind: 'currency'; value: number | null | undefined; bold?: boolean }
   | { kind: 'count'; value: number | null | undefined; bold?: boolean }
-  /** A ratio/percentage — right-aligned like a number but rendered by the
-   * caller, since a share isn't an accounting amount. */
   | { kind: 'ratio'; text: string }
 
 export type AnalysisReportSection =
@@ -68,12 +67,15 @@ export interface AnalysisReportDocument {
   sections: AnalysisReportSection[]
   /** Shown in place of a section's rows when it has none. */
   emptyText: string
+  /** Optional issuer metadata (shop name, address, phone, invoice number, rep, printed date). */
+  issuer?: DocumentIssuerMeta
+  approvalLabels?: [string, string, string]
 }
 
-function renderCell(cell: AnalysisReportCell): HTMLTableCellElement {
+function renderCell(cell: AnalysisReportCell, isLeadingTableCol = false): HTMLTableCellElement {
   switch (cell.kind) {
     case 'text':
-      return reportTextCell(cell.text, { bold: cell.bold })
+      return reportTextCell(cell.text, { bold: cell.bold, nowrap: cell.nowrap ?? isLeadingTableCol })
     case 'currency':
       return reportAmountCell(formatAccountingCurrency(cell.value), { bold: cell.bold })
     case 'count':
@@ -100,48 +102,73 @@ function cellText(cell: AnalysisReportCell): string {
 }
 
 function buildHeroAndSummary(page: HTMLElement, doc: AnalysisReportDocument) {
+  // Eco-Print Theme A: Pure white rounded KPI cards with Teal accent border on Hero
   const hero = el('div', {
-    border: '1.5px solid #999', borderRadius: '4px', padding: '10px 14px', marginBottom: '10px',
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    border: `1.5px solid ${ECO_THEME_A.accent}`,
+    borderRadius: '10px',
+    padding: '12px 16px',
+    marginBottom: '10px',
+    backgroundColor: '#FFFFFF',
   })
   hero.appendChild(el('div', {
-    fontSize: REPORT_PDF_TEXT.heroLabel.fontSize, fontWeight: REPORT_PDF_TEXT.heroLabel.fontWeight,
-    marginBottom: '4px',
+    fontSize: '12px',
+    fontWeight: '800',
+    color: ECO_THEME_A.ink,
   }, doc.hero.label))
   hero.appendChild(el('div', {
-    fontSize: REPORT_PDF_TEXT.heroValue.fontSize, fontWeight: REPORT_PDF_TEXT.heroValue.fontWeight,
+    fontSize: '24px',
+    fontWeight: '800',
     fontVariantNumeric: 'tabular-nums',
+    color: ECO_THEME_A.accent,
+    whiteSpace: 'nowrap',
   }, formatAccountingCurrency(doc.hero.value)))
   page.appendChild(hero)
 
   const grid = el('div', {
-    display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', marginBottom: '16px',
-    border: '1px solid #ddd', padding: '10px 12px',
+    display: 'grid',
+    gridTemplateColumns: 'repeat(4, 1fr)',
+    gap: '8px',
+    marginBottom: '16px',
   })
   for (const item of doc.summary) {
-    const cell = el('div', {})
-    cell.appendChild(el('div', {
-      fontSize: REPORT_PDF_TEXT.heroLabel.fontSize, marginBottom: '3px',
+    const card = el('div', {
+      border: `1px solid ${ECO_THEME_A.border}`,
+      borderRadius: '8px',
+      padding: '8px 10px',
+      backgroundColor: '#FFFFFF',
+    })
+    card.appendChild(el('div', {
+      fontSize: '10px',
+      fontWeight: '700',
+      color: ECO_THEME_A.muted,
+      marginBottom: '3px',
+      whiteSpace: 'nowrap',
     }, item.label))
-    // Left-aligned under its own label (this is a stat grid, not a column
-    // of amounts to compare down), but still set in tabular figures so the
-    // seven cells read as one row of figures rather than as prose.
-    cell.appendChild(el('div', {
-      fontSize: '15px', fontWeight: '800', fontVariantNumeric: 'tabular-nums',
+    card.appendChild(el('div', {
+      fontSize: '14.5px',
+      fontWeight: '800',
+      fontVariantNumeric: 'tabular-nums',
+      color: ECO_THEME_A.ink,
+      whiteSpace: 'nowrap',
     }, cellText(item.cell)))
-    grid.appendChild(cell)
+    grid.appendChild(card)
   }
   page.appendChild(grid)
 }
 
-/** A titled section's table shell. `columns` is given only for a real table;
- * a `list` section has no header row, matching how the payment-method and
- * supplier lists have always read. */
 function buildSectionShell(section: AnalysisReportSection) {
-  const wrapper = el('div', {})
+  const wrapper = el('div', { marginBottom: '12px' })
   wrapper.appendChild(reportSectionTitle(section.title))
+  // Auto layout lets leading date/month columns expand cleanly with nowrap so
+  // "(月)" never breaks onto a second line.
   const table = el('table', {
-    width: '100%', borderCollapse: 'collapse', marginBottom: '10px',
-    ...(section.kind === 'table' ? { tableLayout: 'fixed' } : {}),
+    width: '100%',
+    borderCollapse: 'collapse',
+    marginBottom: '6px',
+    backgroundColor: '#FFFFFF',
   })
   if (section.kind === 'table') {
     const thead = document.createElement('thead')
@@ -158,10 +185,9 @@ function buildSectionShell(section: AnalysisReportSection) {
   return { wrapper, tbody }
 }
 
-function buildRow(cells: AnalysisReportCell[], zebra: boolean): HTMLTableRowElement {
+function buildRow(cells: AnalysisReportCell[], isTable: boolean): HTMLTableRowElement {
   const tr = document.createElement('tr')
-  if (zebra) tr.style.backgroundColor = '#f7f7f7'
-  for (const cell of cells) tr.appendChild(renderCell(cell))
+  cells.forEach((cell, idx) => tr.appendChild(renderCell(cell, isTable && idx === 0)))
   return tr
 }
 
@@ -194,7 +220,7 @@ export function buildAnalysisReportPages(
   const threshold = estimateUnshrunkHeightPx(ANALYSIS_REPORT_PAGE_WIDTH_PX)
 
   let page = addPage()
-  page.appendChild(buildReportHeader(doc.titleText, doc.reportTypeText))
+  page.appendChild(buildReportHeader(doc.titleText, doc.reportTypeText, doc.issuer))
   buildHeroAndSummary(page, doc)
 
   // Filled in as continuation pages are created; a page's "月报 2/3" label
@@ -227,8 +253,9 @@ export function buildAnalysisReportPages(
     }
 
     // Attempt 1: the whole section fits onto whatever's already here.
+    const isTable = section.kind === 'table'
     let { wrapper, tbody } = buildSectionShell(section)
-    section.rows.forEach((cells, i) => tbody.appendChild(buildRow(cells, i % 2 === 1)))
+    section.rows.forEach((cells) => tbody.appendChild(buildRow(cells, isTable)))
     page.appendChild(wrapper)
     if (fits()) return
     page.removeChild(wrapper)
@@ -236,7 +263,7 @@ export function buildAnalysisReportPages(
     // Attempt 2: it fits fine on a fresh page of its own.
     startContinuationPage()
     ;({ wrapper, tbody } = buildSectionShell(section))
-    section.rows.forEach((cells, i) => tbody.appendChild(buildRow(cells, i % 2 === 1)))
+    section.rows.forEach((cells) => tbody.appendChild(buildRow(cells, isTable)))
     page.appendChild(wrapper)
     if (fits()) return
     page.removeChild(wrapper)
@@ -245,8 +272,8 @@ export function buildAnalysisReportPages(
     // a row wholesale onto the next page rather than splitting it.
     ;({ wrapper, tbody } = buildSectionShell(section))
     page.appendChild(wrapper)
-    section.rows.forEach((cells, i) => {
-      const tr = buildRow(cells, i % 2 === 1)
+    section.rows.forEach((cells) => {
+      const tr = buildRow(cells, isTable)
       tbody.appendChild(tr)
       if (!fits()) {
         tbody.removeChild(tr)
@@ -259,6 +286,15 @@ export function buildAnalysisReportPages(
   }
 
   for (const section of doc.sections) appendSection(section)
+
+  // Approval stamp strip on the final page (moves to a fresh page if tight)
+  const approval = buildApprovalStampBar(doc.approvalLabels)
+  page.appendChild(approval)
+  if (!fits()) {
+    page.removeChild(approval)
+    startContinuationPage()
+    page.appendChild(approval)
+  }
 
   continuationLabels.forEach((label, i) => {
     label.textContent = `${doc.reportTypeText}　${i + 2}/${pageCount}`

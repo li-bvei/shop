@@ -24,6 +24,7 @@ export interface DashboardSummary {
   branchRevenueToday: BranchRevenue[]
 }
 
-export async function fetchDashboardSummary(): Promise<DashboardSummary> {
-  return http.get<DashboardSummary>('/dashboard/summary/')
+export async function fetchDashboardSummary(branchId?: string): Promise<DashboardSummary> {
+  const q = branchId ? `?branch=${encodeURIComponent(branchId)}` : ''
+  return http.get<DashboardSummary>(`/dashboard/summary/${q}`)
 }

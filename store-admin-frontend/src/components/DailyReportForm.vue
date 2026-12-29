@@ -3,6 +3,8 @@ export interface ExpenseRow {
   itemName: string
   amount: number | null
   purpose: string
+  category?: string
+  taxRate?: string
 }
 
 export const CASH_REGISTER_DENOMINATIONS = [10000, 5000, 1000, 500, 100, 50, 10, 5, 1] as const
@@ -30,6 +32,7 @@ export interface DailyReportFormData {
    * day never rewrites another day's totals. A new day is pre-filled from the
    * previous report's float (see DailyReportView.vue). */
   cashRegisterFloat: Record<string, number | null>
+  note?: string
 }
 
 export function createEmptyCashRegisterFloat(): Record<string, number | null> {
@@ -60,6 +63,7 @@ export function normalizeDailyReportFormData(data: Partial<DailyReportFormData>)
       ...createEmptyCashRegisterFloat(),
       ...data.cashRegisterFloat,
     },
+    note: data.note ?? '',
   }
 }
 
@@ -222,6 +226,9 @@ import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
 import { personInChargeChoices, staffDisplayName } from '@/utils/staffNames'
 import type { PaymentMethodDef } from '@/api/masterData'
 import { fetchCashRegisterDefaults, updateCashRegisterDefaults, type CashRegisterDefaults } from '@/api/cashRegisterDefaults'
+import { EXPENSE_CATEGORIES, TAX_RATES } from '@/utils/accounting'
+import { useAuthStore } from '@/stores/auth'
+import { useBranchStore } from '@/stores/branches'
 import { formatCurrency, formatSignedCurrency } from '@/utils/format'
 import MoneyInput from '@/components/MoneyInput.vue'
 import NumberInput from '@/components/NumberInput.vue'
@@ -246,6 +253,13 @@ const props = defineProps<{
 const data = defineModel<DailyReportFormData>('data', { required: true })
 
 const { t } = useI18n()
+const auth = useAuthStore()
+const branchStore = useBranchStore()
+const currentBranch = computed(() => branchStore.list.find((b) => b.id === props.branchId))
+const showMorningSplit = computed(() => currentBranch.value?.enableMorningSplit ?? true)
+const showCashRegister = computed(() => currentBranch.value?.enableCashRegisterCount ?? true)
+const showTaxInvoice = computed(() => auth.hasFeature('tax'))
+const showReportNote = computed(() => currentBranch.value?.enableReportNote ?? true)
 
 interface SuggestionOption extends ExpenseSuggestion {
   value: string
@@ -268,6 +282,18 @@ function cashRegisterRowSubtotal(denomination: number) {
 }
 
 const derived = computed(() => computeDerived(data.value, paymentMethods.value))
+const liveAvgSpend = computed(() => {
+  const rev = data.value.totalRevenue ?? 0
+  const cust = data.value.totalCustomers ?? 0
+  return cust > 0 ? Math.round(rev / cust) : 0
+})
+const nonCashTotal = computed(() => Math.max(0, (data.value.totalRevenue ?? 0) - derived.value.cashAmount))
+const cashRegisterFloatTotal = computed(() => (
+  CASH_REGISTER_FLOAT_DENOMINATIONS.reduce(
+    (sum, denomination) => sum + denomination * (data.value.cashRegisterFloat[String(denomination)] ?? 0),
+    0,
+  )
+))
 const cashRegister = computed(() => computeCashRegisterStatus(
   data.value.cashRegisterCounts,
   data.value.cashRegisterFloat,
@@ -371,13 +397,17 @@ async function querySuggestions(queryString: string, cb: (results: SuggestionOpt
 function handleSelectSuggestion(row: ExpenseRow, suggestion: SuggestionOption) {
   row.itemName = suggestion.itemName
   row.purpose = suggestion.lastPurpose
+  if (suggestion.lastCategory) row.category = suggestion.lastCategory
+  if (suggestion.lastTaxRate) row.taxRate = suggestion.lastTaxRate
 }
 
 function applyQuickSuggestion(suggestion: SuggestionOption) {
   const emptyRow = data.value.expenses.find((r) => !r.itemName)
-  const target = emptyRow ?? { itemName: '', amount: null, purpose: '' }
+  const target: ExpenseRow = emptyRow ?? { itemName: '', amount: null, purpose: '', category: '', taxRate: '' }
   target.itemName = suggestion.itemName
   target.purpose = suggestion.lastPurpose
+  if (suggestion.lastCategory) target.category = suggestion.lastCategory
+  if (suggestion.lastTaxRate) target.taxRate = suggestion.lastTaxRate
   if (!emptyRow) data.value.expenses.push(target)
 }
 
@@ -440,20 +470,54 @@ async function handleAddPaymentMethod() {
 <template>
   <el-form :disabled="readonly">
   <div class="daily-report-form">
+    <!-- Top Live 4-KPI Summary Strip (Plan 2: instant visibility, zero tabs) -->
+    <div class="live-kpi-strip no-print" :class="{ 'cols-3': !showCashRegister }">
+      <div class="live-kpi-card">
+        <span class="lk-label">{{ t('dailyReport.totalRevenue') }}</span>
+        <strong class="lk-value">{{ formatCurrency(data.totalRevenue ?? 0) }}</strong>
+        <span class="lk-sub">
+          {{ data.totalCustomers ?? 0 }}{{ t('dashboard.personUnit') }} · {{ t('dailyReport.liveAvgSpend', { amount: formatCurrency(liveAvgSpend) }) }}
+        </span>
+      </div>
+      <div class="live-kpi-card">
+        <span class="lk-label">{{ t('dailyReport.cashSalesAutoLabel') }}</span>
+        <strong class="lk-value">{{ formatCurrency(derived.cashAmount) }}</strong>
+        <span class="lk-sub">{{ t('dailyReport.nonCashTotalLabel', { amount: formatCurrency(nonCashTotal) }) }}</span>
+      </div>
+      <div class="live-kpi-card is-accent">
+        <span class="lk-label">{{ t('dailyReport.cashRemaining') }}</span>
+        <strong class="lk-value">{{ formatCurrency(derived.cashRemaining) }}</strong>
+        <span class="lk-sub">{{ t('dailyReport.expenseTotal') }} {{ formatCurrency(derived.expenseTotal) }}</span>
+      </div>
+      <div v-if="showCashRegister" class="live-kpi-card">
+        <span class="lk-label">{{ t('dailyReport.cashRegisterActual') }}</span>
+        <strong class="lk-value">{{ formatCurrency(cashRegister.actual) }}</strong>
+        <span class="lk-status-pill" :class="`is-${cashRegister.status}`">
+          <template v-if="cashRegister.status === 'match'">{{ t('dailyReport.cashRegisterMatch') }}</template>
+          <template v-else-if="cashRegister.status === 'over'">{{ t('dailyReport.cashRegisterOver', { amount: formatCurrency(cashRegister.difference) }) }}</template>
+          <template v-else-if="cashRegister.status === 'short'">{{ t('dailyReport.cashRegisterShort', { amount: formatCurrency(Math.abs(cashRegister.difference)) }) }}</template>
+          <template v-else>{{ t('dailyReport.cashRegisterEmpty') }}</template>
+        </span>
+      </div>
+    </div>
+
+    <!-- Section 1: Person in Charge + Decluttered Sales & AM/PM Split -->
     <section class="report-section">
-      <div class="form-field standalone person-field">
-        <label><el-icon class="field-icon"><User /></el-icon>{{ t('dailyReport.personInCharge') }}</label>
-        <el-select
-          v-model="data.personInCharge"
-          style="width: 200px"
-          :placeholder="t('dailyReport.personInChargePlaceholder')"
-        >
-          <el-option v-for="s in hallStaff" :key="s.id" :value="s.id" :label="staffDisplayName(hallStaff, s.id, t('staff.statusInactive'))" />
-        </el-select>
+      <div class="sales-section-head">
+        <div class="person-inline">
+          <label><el-icon class="field-icon"><User /></el-icon>{{ t('dailyReport.personInCharge') }}</label>
+          <el-select
+            v-model="data.personInCharge"
+            style="width: 200px"
+            :placeholder="t('dailyReport.personInChargePlaceholder')"
+          >
+            <el-option v-for="s in hallStaff" :key="s.id" :value="s.id" :label="staffDisplayName(hallStaff, s.id, t('staff.statusInactive'))" />
+          </el-select>
+        </div>
       </div>
 
-      <div class="stat-grid">
-        <div class="stat-tile">
+      <div class="stat-grid primary-sales-grid">
+        <div class="stat-tile is-hero">
           <label>{{ t('dailyReport.totalRevenue') }}</label>
           <MoneyInput v-model="data.totalRevenue" />
         </div>
@@ -467,53 +531,63 @@ async function handleAddPaymentMethod() {
         </div>
       </div>
 
-      <div class="section-title">{{ t('dailyReport.splitLabel') }}</div>
-      <div class="stat-grid">
-        <div class="stat-tile">
-          <label>{{ t('dailyReport.morningRevenue') }}</label>
-          <MoneyInput v-model="data.morningRevenue" />
+      <template v-if="showMorningSplit">
+        <div class="split-block">
+          <div class="split-block-label">{{ t('dailyReport.splitLabel') }}</div>
+          <div class="stat-grid split-input-grid">
+            <div class="stat-tile subtle">
+              <label>{{ t('dailyReport.morningRevenue') }}</label>
+              <MoneyInput v-model="data.morningRevenue" />
+            </div>
+            <div class="stat-tile subtle">
+              <label>{{ t('dailyReport.morningCustomers') }}</label>
+              <NumberInput v-model="data.morningCustomers" />
+            </div>
+            <div class="stat-tile subtle">
+              <label>{{ t('dailyReport.morningGroupCount') }}</label>
+              <NumberInput v-model="data.morningGroupCount" />
+            </div>
+          </div>
+          <div class="afternoon-strip">
+            <div class="af-item" :class="{ 'is-negative': derived.afternoonRevenue < 0 }">
+              <span>{{ t('dailyReport.afternoonRevenueAuto') }}</span>
+              <strong>{{ formatCurrency(derived.afternoonRevenue) }}</strong>
+            </div>
+            <div class="af-item" :class="{ 'is-negative': derived.afternoonCustomers < 0 }">
+              <span>{{ t('dailyReport.afternoonCustomersAuto') }}</span>
+              <strong>{{ derived.afternoonCustomers }}</strong>
+            </div>
+            <div class="af-item" :class="{ 'is-negative': derived.afternoonGroupCount < 0 }">
+              <span>{{ t('dailyReport.afternoonGroupCountAuto') }}</span>
+              <strong>{{ derived.afternoonGroupCount }}</strong>
+            </div>
+          </div>
+          <p
+            v-if="derived.afternoonRevenue < 0 || derived.afternoonCustomers < 0 || derived.afternoonGroupCount < 0"
+            class="split-warning"
+            role="alert"
+          >
+            {{ t('dailyReport.morningExceedsTotal') }}
+          </p>
         </div>
-        <div class="stat-tile">
-          <label>{{ t('dailyReport.morningCustomers') }}</label>
-          <NumberInput v-model="data.morningCustomers" />
-        </div>
-        <div class="stat-tile">
-          <label>{{ t('dailyReport.morningGroupCount') }}</label>
-          <NumberInput v-model="data.morningGroupCount" />
-        </div>
-      </div>
-      <div class="stat-grid">
-        <div class="stat-tile auto" :class="{ 'is-negative': derived.afternoonRevenue < 0 }">
-          <label>{{ t('dailyReport.afternoonRevenueAuto') }}</label>
-          <el-input :model-value="formatCurrency(derived.afternoonRevenue)" disabled />
-        </div>
-        <div class="stat-tile auto" :class="{ 'is-negative': derived.afternoonCustomers < 0 }">
-          <label>{{ t('dailyReport.afternoonCustomersAuto') }}</label>
-          <el-input :model-value="derived.afternoonCustomers" disabled />
-        </div>
-        <div class="stat-tile auto" :class="{ 'is-negative': derived.afternoonGroupCount < 0 }">
-          <label>{{ t('dailyReport.afternoonGroupCountAuto') }}</label>
-          <el-input :model-value="derived.afternoonGroupCount" disabled />
-        </div>
-      </div>
-      <p
-        v-if="derived.afternoonRevenue < 0 || derived.afternoonCustomers < 0 || derived.afternoonGroupCount < 0"
-        class="split-warning"
-        role="alert"
-      >
-        {{ t('dailyReport.morningExceedsTotal') }}
-      </p>
+      </template>
     </section>
 
-    <div class="two-col-section">
-      <section class="report-section col">
-        <div class="section-title"><el-icon class="field-icon"><CreditCard /></el-icon>{{ t('dailyReport.paymentMethodsTitle') }}</div>
+    <!-- Section 2: Balanced Cash Reconciliation Pair (Payments Left | Cash Register Right) -->
+    <div class="two-col-section" :class="{ 'single-col': !showCashRegister }">
+      <section class="report-section col pm-section">
+        <div class="section-title">
+          <span><el-icon class="field-icon"><CreditCard /></el-icon>{{ t('dailyReport.paymentMethodsTitle') }}</span>
+        </div>
         <div class="list-rows">
           <div
             v-for="method in visiblePaymentMethods"
             :key="method.id"
             class="pm-row"
-            :class="{ 'pm-zero-print-hide': !method.protected && !data.paymentAmounts[String(method.id)] }"
+            :class="{
+              'pm-zero-print-hide': !method.protected && !data.paymentAmounts[String(method.id)],
+              'pm-is-cash': method.protected,
+            }"
           >
             <span class="pm-name"><span class="pm-dot" />{{ paymentMethodLabel(method) }}</span>
             <div class="pm-controls">
@@ -537,121 +611,196 @@ async function handleAddPaymentMethod() {
             </div>
           </div>
         </div>
-        <span v-if="!readonly" class="add-row-btn no-print" @click="handleAddPaymentMethod">
+        <span v-if="!readonly" class="add-row-btn pm-add-btn no-print" @click="handleAddPaymentMethod">
           <el-icon><Plus /></el-icon>{{ t('dailyReport.addPaymentMethod') }}
         </span>
       </section>
 
-      <div class="cash-expense-col">
-        <section class="report-section col expense-section">
-          <div class="section-title expense-label-row">
-            <span><el-icon class="field-icon"><Tickets /></el-icon>{{ t('dailyReport.expenseTitle') }}</span>
-            <span class="expense-total">{{ t('dailyReport.expenseTotal') }} {{ formatCurrency(derived.expenseTotal) }}</span>
-          </div>
-          <div v-for="(row, index) in data.expenses" :key="index" class="expense-row">
-            <div class="i1">
-              <el-autocomplete
-                v-model="row.itemName"
-                :placeholder="t('dailyReport.itemNamePlaceholder')"
-                :fetch-suggestions="querySuggestions"
-                @select="(s: SuggestionOption) => handleSelectSuggestion(row, s)"
-              />
+      <section v-if="showCashRegister" class="report-section col cash-register-section">
+        <div class="section-title">
+          <span><el-icon class="field-icon"><Wallet /></el-icon>{{ t('dailyReport.cashRegisterTitle') }}</span>
+        </div>
+        <div class="cash-register-layout">
+          <div class="cash-register-table has-defaults-column">
+            <div class="cash-register-row cash-register-header">
+              <span>{{ t('dailyReport.cashRegisterDenomination') }}</span>
+              <span class="text-right">{{ t('dailyReport.cashRegisterQuantity') }}</span>
+              <span class="text-right">{{ t('dailyReport.cashRegisterSubtotal') }}</span>
+              <span class="text-right">{{ t('dailyReport.cashRegisterDefaultQuantity') }}</span>
             </div>
-            <MoneyInput v-model="row.amount" class="i2" />
-            <el-input v-model="row.purpose" class="i3" :placeholder="t('dailyReport.purposePlaceholder')" />
-            <el-button circle text :icon="Close" class="remove-row-btn no-print" @click="removeExpenseRow(index)" />
-          </div>
-
-          <div v-if="!readonly" class="expense-actions no-print">
-            <span class="add-row-btn" @click="addExpenseRow"><el-icon><Plus /></el-icon>{{ t('dailyReport.addExpenseRow') }}</span>
-            <span
-              v-for="s in topSuggestions"
-              :key="s.itemName"
-              class="suggest-tag"
-              @click="applyQuickSuggestion(s)"
-            >{{ s.itemName }}</span>
-          </div>
-        </section>
-
-        <section class="report-section col cash-register-section">
-          <div class="section-title">
-            <el-icon class="field-icon"><Wallet /></el-icon>{{ t('dailyReport.cashRegisterTitle') }}
-          </div>
-          <p class="cash-register-hint">{{ t('dailyReport.cashRegisterHint') }}</p>
-          <div class="cash-register-layout">
-            <div class="cash-register-table has-defaults-column">
-              <div class="cash-register-row cash-register-header">
-                <span>{{ t('dailyReport.cashRegisterDenomination') }}</span>
-                <span>{{ t('dailyReport.cashRegisterQuantity') }}</span>
-                <span>{{ t('dailyReport.cashRegisterSubtotal') }}</span>
-                <span>{{ t('dailyReport.cashRegisterDefaultQuantity') }}</span>
-              </div>
-              <div v-for="denomination in CASH_REGISTER_DENOMINATIONS" :key="denomination" class="cash-register-row">
-                <strong>{{ formatCurrency(denomination) }}</strong>
+            <div
+              v-for="denomination in CASH_REGISTER_DENOMINATIONS"
+              :key="denomination"
+              class="cash-register-row"
+              :class="{ 'is-coin-start': denomination === 500 }"
+            >
+              <strong class="denom-label">{{ formatCurrency(denomination) }}</strong>
+              <NumberInput
+                v-model="data.cashRegisterCounts[String(denomination)]"
+                class="cash-register-quantity"
+              />
+              <span class="cash-register-subtotal">{{ formatCurrency(cashRegisterRowSubtotal(denomination)) }}</span>
+              <div
+                v-if="(CASH_REGISTER_FLOAT_DENOMINATIONS as readonly number[]).includes(denomination)"
+                class="cash-register-default-cell"
+              >
                 <NumberInput
-                  v-model="data.cashRegisterCounts[String(denomination)]"
-                  class="cash-register-quantity"
-                />
-                <span class="cash-register-subtotal">{{ formatCurrency(cashRegisterRowSubtotal(denomination)) }}</span>
-                <NumberInput
-                  v-if="(CASH_REGISTER_FLOAT_DENOMINATIONS as readonly number[]).includes(denomination)"
                   v-model="data.cashRegisterFloat[String(denomination)]"
                   class="cash-register-default"
                 />
-                <span v-else class="cash-register-default-empty" aria-hidden="true">—</span>
+                <span
+                  v-if="(data.cashRegisterFloat[String(denomination)] ?? 0) > 0"
+                  class="cash-register-float-amt"
+                >
+                  {{ formatCurrency(denomination * (data.cashRegisterFloat[String(denomination)] ?? 0)) }}
+                </span>
               </div>
-            </div>
-            <div class="cash-register-summary">
-              <div class="cash-register-summary-row">
-                <span>{{ t('dailyReport.cashRegisterExpected') }}</span>
-                <NumberInput
-                  v-if="allowCashRegisterDefaultEdits"
-                  v-model="cashRegisterDefaults.expectedTotal"
-                  size="small"
-                  prefix="¥"
-                  class="cash-register-expected-input"
-                  :disabled="savingExpectedTotal"
-                  @change="handleUpdateExpectedTotal"
-                />
-                <strong v-else>{{ formatCurrency(cashRegisterDefaults.expectedTotal) }}</strong>
-              </div>
-              <div class="cash-register-summary-row actual">
-                <span>{{ t('dailyReport.cashRegisterActual') }}</span>
-                <strong>{{ formatCurrency(cashRegister.actual) }}</strong>
-              </div>
-              <div class="cash-register-status" :class="`is-${cashRegister.status}`">
-                <el-icon v-if="cashRegister.status === 'match'"><CircleCheckFilled /></el-icon>
-                <el-icon v-else-if="cashRegister.status === 'over'"><WarningFilled /></el-icon>
-                <el-icon v-else-if="cashRegister.status === 'short'"><CircleCloseFilled /></el-icon>
-                <el-icon v-else><Wallet /></el-icon>
-                <span v-if="cashRegister.status === 'match'">{{ t('dailyReport.cashRegisterMatch') }}</span>
-                <span v-else-if="cashRegister.status === 'over'">{{ t('dailyReport.cashRegisterOver', { amount: formatCurrency(cashRegister.difference) }) }}</span>
-                <span v-else-if="cashRegister.status === 'short'">{{ t('dailyReport.cashRegisterShort', { amount: formatCurrency(Math.abs(cashRegister.difference)) }) }}</span>
-                <span v-else>{{ t('dailyReport.cashRegisterEmpty') }}</span>
-              </div>
-              <div v-if="previousDay !== undefined" class="cash-register-carryover">
-                <template v-if="cashCarryover">
-                  <div class="cash-register-summary-row">
-                    <span>{{ t('dailyReport.cashRegisterPreviousCarryover') }}</span>
-                    <strong>{{ formatSignedCurrency(cashCarryover.previousDifference) }}</strong>
-                  </div>
-                  <div class="cash-register-summary-row actual">
-                    <span>{{ t('dailyReport.cashRegisterTodayDifference') }}</span>
-                    <strong>{{ formatSignedCurrency(cashCarryover.todayDifference) }}</strong>
-                  </div>
-                </template>
-                <p v-else class="cash-register-carryover-note">{{ t('dailyReport.cashRegisterPreviousDayUnavailable') }}</p>
-              </div>
+              <span v-else class="cash-register-default-empty" aria-hidden="true">—</span>
             </div>
           </div>
-        </section>
-      </div>
+
+          <!-- Full Cash Register Summary: Expected Total, Float Subtotal, Actual Total, Match/Diff & Previous-Day Carryover -->
+          <div class="cash-register-summary">
+            <div class="cash-register-summary-row">
+              <span>{{ t('dailyReport.cashRegisterExpected') }}</span>
+              <NumberInput
+                v-if="allowCashRegisterDefaultEdits"
+                v-model="cashRegisterDefaults.expectedTotal"
+                size="small"
+                prefix="¥"
+                class="cash-register-expected-input"
+                :disabled="savingExpectedTotal"
+                @change="handleUpdateExpectedTotal"
+              />
+              <strong v-else>{{ formatCurrency(cashRegisterDefaults.expectedTotal) }}</strong>
+            </div>
+            <div class="cash-register-summary-row">
+              <span>{{ t('dailyReport.cashRegisterFloatTotal') }}</span>
+              <strong>{{ formatCurrency(cashRegisterFloatTotal) }}</strong>
+            </div>
+            <div class="cash-register-summary-row actual">
+              <span>{{ t('dailyReport.cashRegisterActual') }}</span>
+              <strong>{{ formatCurrency(cashRegister.actual) }}</strong>
+            </div>
+            <div class="cash-register-status" :class="`is-${cashRegister.status}`">
+              <el-icon v-if="cashRegister.status === 'match'"><CircleCheckFilled /></el-icon>
+              <el-icon v-else-if="cashRegister.status === 'over'"><WarningFilled /></el-icon>
+              <el-icon v-else-if="cashRegister.status === 'short'"><CircleCloseFilled /></el-icon>
+              <el-icon v-else><Wallet /></el-icon>
+              <span v-if="cashRegister.status === 'match'">{{ t('dailyReport.cashRegisterMatch') }}</span>
+              <span v-else-if="cashRegister.status === 'over'">{{ t('dailyReport.cashRegisterOver', { amount: formatCurrency(cashRegister.difference) }) }}</span>
+              <span v-else-if="cashRegister.status === 'short'">{{ t('dailyReport.cashRegisterShort', { amount: formatCurrency(Math.abs(cashRegister.difference)) }) }}</span>
+              <span v-else>{{ t('dailyReport.cashRegisterEmpty') }}</span>
+            </div>
+            <div v-if="previousDay !== undefined" class="cash-register-carryover">
+              <template v-if="cashCarryover">
+                <div class="cash-register-summary-row">
+                  <span>{{ t('dailyReport.cashRegisterPreviousCarryover') }}</span>
+                  <strong>{{ formatSignedCurrency(cashCarryover.previousDifference) }}</strong>
+                </div>
+                <div class="cash-register-summary-row actual">
+                  <span>{{ t('dailyReport.cashRegisterTodayDifference') }}</span>
+                  <strong>{{ formatSignedCurrency(cashCarryover.todayDifference) }}</strong>
+                </div>
+              </template>
+              <p v-else class="cash-register-carryover-note">{{ t('dailyReport.cashRegisterPreviousDayUnavailable') }}</p>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
+    <!-- Section 3: Full-Width Single-Line Expenses Card (zero jagged wrapping!) -->
+    <section class="report-section expense-section">
+      <div class="section-title expense-label-row">
+        <span><el-icon class="field-icon"><Tickets /></el-icon>{{ t('dailyReport.expenseTitle') }}</span>
+        <span class="expense-total">{{ t('dailyReport.expenseTotal') }} {{ formatCurrency(derived.expenseTotal) }}</span>
+      </div>
+
+      <div v-if="data.expenses.length" class="expense-table-head no-print" :class="{ 'no-tax': !showTaxInvoice }">
+        <span>{{ t('dailyReport.expenseItemCol') }}</span>
+        <span>{{ t('purchasing.amountAuto') }}</span>
+        <span>{{ t('accounting.categoryPlaceholder') }}</span>
+        <span v-if="showTaxInvoice">{{ t('accounting.taxRate') }}</span>
+        <span>{{ t('dailyReport.expensePurposeCol') }}</span>
+        <span />
+      </div>
+
+      <div v-for="(row, index) in data.expenses" :key="index" class="expense-row" :class="{ 'no-tax': !showTaxInvoice }">
+        <div class="i1">
+          <el-autocomplete
+            v-model="row.itemName"
+            :placeholder="t('dailyReport.itemNamePlaceholder')"
+            :fetch-suggestions="querySuggestions"
+            @select="(s: SuggestionOption) => handleSelectSuggestion(row, s)"
+          />
+        </div>
+        <MoneyInput v-model="row.amount" class="i2" />
+        <el-select
+          v-model="row.category"
+          clearable
+          size="default"
+          class="i-cat"
+          :placeholder="t('accounting.categoryPlaceholder')"
+        >
+          <el-option
+            v-for="cat in EXPENSE_CATEGORIES"
+            :key="cat"
+            :value="cat"
+            :label="t(`accounting.categories.${cat}`)"
+          />
+        </el-select>
+        <el-select
+          v-if="showTaxInvoice"
+          v-model="row.taxRate"
+          clearable
+          size="default"
+          class="i-tax"
+          :placeholder="t('accounting.taxRate')"
+        >
+          <el-option
+            v-for="rate in TAX_RATES"
+            :key="rate"
+            :value="rate"
+            :label="t(`accounting.taxRates.${rate}`)"
+          />
+        </el-select>
+        <el-input v-model="row.purpose" class="i3" :placeholder="t('dailyReport.purposePlaceholder')" />
+        <el-button circle text :icon="Close" class="remove-row-btn no-print" @click="removeExpenseRow(index)" />
+      </div>
+
+      <div v-if="!readonly" class="expense-actions no-print">
+        <span class="add-row-btn" @click="addExpenseRow"><el-icon><Plus /></el-icon>{{ t('dailyReport.addExpenseRow') }}</span>
+        <span
+          v-for="s in topSuggestions"
+          :key="s.itemName"
+          class="suggest-tag"
+          @click="applyQuickSuggestion(s)"
+        >{{ s.itemName }}</span>
+      </div>
+    </section>
+
+    <section v-if="showReportNote" class="report-section">
+      <div class="section-title">{{ t('dailyReport.noteTitle') }}</div>
+      <el-input
+        v-model="data.note"
+        type="textarea"
+        :rows="2"
+        maxlength="2000"
+        :placeholder="t('dailyReport.notePlaceholder')"
+      />
+    </section>
+
+    <!-- Bottom Obsidian Settlement Strip (echoes Bento Dashboard!) -->
     <div class="cash-stat">
       <div class="left">
-        <el-icon :size="19"><Wallet /></el-icon>
-        <span class="label">{{ t('dailyReport.cashRemaining') }}</span>
+        <el-icon :size="20"><Wallet /></el-icon>
+        <div class="cash-stat-text">
+          <span class="label">{{ t('dailyReport.cashRemaining') }}</span>
+          <span class="formula">
+            {{ t('dailyReport.cashFormulaHint', { cash: formatCurrency(derived.cashAmount), expense: formatCurrency(derived.expenseTotal) }) }}
+          </span>
+        </div>
       </div>
       <span class="value">{{ formatCurrency(derived.cashRemaining) }}</span>
     </div>
@@ -660,85 +809,224 @@ async function handleAddPaymentMethod() {
 </template>
 
 <style scoped>
-.top-fields {
-  max-width: 620px;
+/* --- Top Live 4-KPI Summary Strip --- */
+.live-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.live-kpi-strip.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.live-kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  box-shadow: var(--shadow-soft);
+}
+
+.live-kpi-card.is-accent {
+  border: 1.5px solid #0d9488;
+  background: linear-gradient(180deg, rgba(13, 148, 136, 0.05) 0%, var(--surface) 100%);
+}
+
+.lk-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-tertiary);
+}
+
+.live-kpi-card.is-accent .lk-label {
+  color: #0d9488;
+}
+
+.lk-value {
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.live-kpi-card.is-accent .lk-value {
+  color: #0d9488;
+}
+
+.lk-sub {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.lk-status-pill {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+}
+
+.lk-status-pill.is-match {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.lk-status-pill.is-over {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+.lk-status-pill.is-short {
+  background: rgba(239, 68, 68, 0.14);
+  color: #dc2626;
 }
 
 .report-section {
   background: var(--surface);
-  border-radius: var(--radius-md);
-  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px 20px;
   box-shadow: var(--shadow-soft);
   margin-bottom: 16px;
 }
 
 .field-icon {
-  color: var(--text-tertiary);
-  margin-right: 5px;
+  color: #0d9488;
+  margin-right: 6px;
   vertical-align: -2px;
 }
 
-.person-field {
-  margin-bottom: 18px;
-}
-
-.person-field label {
+.sales-section-head {
   display: flex;
   align-items: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-  margin-bottom: 8px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
 }
 
-.form-field.standalone {
-  margin-bottom: 18px;
+.person-inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.person-inline label {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .stat-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
-  margin-bottom: 6px;
 }
 
 .stat-tile {
-  background: var(--surface-alt);
+  background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: 12px;
   padding: 10px 12px 12px;
+  transition: border-color 0.15s;
 }
 
-.stat-tile.auto {
-  background: var(--track-bg);
+.stat-tile:focus-within {
+  border-color: #0d9488;
+}
+
+.stat-tile.is-hero {
+  border: 1.5px solid #0d9488;
+  background: rgba(13, 148, 136, 0.04);
+}
+
+.stat-tile.is-hero label {
+  color: #0d9488;
+  font-weight: 700;
+}
+
+.stat-tile.subtle {
+  background: transparent;
+  border-radius: 10px;
+  padding: 8px 10px 10px;
 }
 
 .stat-tile label {
   font-size: 12px;
+  font-weight: 600;
   color: var(--text-secondary);
   display: block;
   margin-bottom: 6px;
 }
 
 .stat-tile :deep(.el-input__wrapper) {
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   background: var(--surface);
-  box-shadow: none;
+  box-shadow: 0 0 0 1px var(--border) inset;
 }
 
-.stat-tile.auto :deep(.el-input__wrapper) {
-  background: transparent;
+.stat-tile.is-hero :deep(.el-input__inner) {
+  font-size: 17px;
+  font-weight: 800;
 }
 
-/* 午後 = 合計 − 午前 went negative: the morning figure is larger than the
- * day's total, almost always a typo in one of the two. */
-.stat-tile.is-negative {
-  border-color: var(--el-color-danger);
+.split-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
 }
 
-.stat-tile.is-negative :deep(.el-input__inner) {
+.split-block-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+}
+
+.afternoon-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.af-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.af-item strong {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.af-item.is-negative strong {
   color: var(--el-color-danger);
-  -webkit-text-fill-color: var(--el-color-danger);
 }
 
 .split-warning {
@@ -750,54 +1038,53 @@ async function handleAddPaymentMethod() {
 .section-title {
   display: flex;
   align-items: center;
-  font-size: 14px;
-  font-weight: 600;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14.5px;
+  font-weight: 800;
   color: var(--text-primary);
-  margin: 20px 0 12px;
-  padding-top: 16px;
-  border-top: 1px solid var(--border);
-}
-
-.report-section > .section-title:first-child {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: none;
+  margin: 0 0 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
 }
 
 .two-col-section {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1.15fr;
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
+  margin-bottom: 16px;
 }
 
-.cash-expense-col {
+.two-col-section.single-col {
+  grid-template-columns: 1fr;
+}
+
+.two-col-section > .report-section {
+  margin-bottom: 0;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  min-width: 0;
 }
 
-.cash-expense-col > .report-section {
-  margin-bottom: 0;
-}
+@media (max-width: 960px) {
+  .live-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 
-@media (max-width: 760px) {
   .two-col-section {
     grid-template-columns: 1fr;
   }
 }
 
-@media (max-width: 480px) {
-  /* 3 columns force short labels like "营业额（总）" to wrap onto two
-     lines at phone width — 2 columns gives each tile enough room. */
-  .stat-grid {
-    grid-template-columns: repeat(2, 1fr);
+@media (max-width: 560px) {
+  .stat-grid,
+  .afternoon-strip {
+    grid-template-columns: 1fr;
   }
 }
 
 .list-rows {
-  border-top: 1px solid var(--border);
+  flex: 1;
 }
 
 .pm-row {
@@ -805,16 +1092,31 @@ async function handleAddPaymentMethod() {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 2px;
+  padding: 9px 4px;
   border-bottom: 1px solid var(--border);
   gap: 6px 10px;
 }
 
-/* A name never breaks mid-word ("クレジットカー/ド"): when it does not fit
-   beside the amount, the amount moves to its own line, still right-aligned
-   in the same column as every other row's. */
+.pm-row.pm-is-cash {
+  background: rgba(13, 148, 136, 0.05);
+  border-radius: 8px;
+  padding: 10px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(13, 148, 136, 0.25);
+}
+
+.pm-row.pm-is-cash .pm-name {
+  color: #0d9488;
+  font-weight: 800;
+}
+
+.pm-row.pm-is-cash .pm-dot {
+  background: #0d9488;
+}
+
 .pm-name {
   font-size: 13.5px;
+  font-weight: 500;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -839,25 +1141,31 @@ async function handleAddPaymentMethod() {
 }
 
 .pm-input {
-  width: 110px;
+  width: 122px;
 }
 
 .pm-input :deep(.el-input__inner) {
   text-align: right;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .pm-input.auto :deep(.el-input__wrapper) {
-  background: var(--track-bg);
+  background: transparent;
+  box-shadow: none;
+}
+
+.pm-input.auto :deep(.el-input__inner) {
+  color: #0d9488;
+  -webkit-text-fill-color: #0d9488;
+  font-size: 15px;
+  font-weight: 800;
 }
 
 .pm-actions {
   display: flex;
   align-items: center;
   gap: 2px;
-  /* Reserved even when empty so every row's amount input lines up in the
-     same column — the protected cash row has no rename/delete actions,
-     but hiding them via visibility (not v-if) keeps their width in the
-     layout instead of letting the row narrow and shift left. */
   width: 56px;
   flex-shrink: 0;
 }
@@ -867,56 +1175,55 @@ async function handleAddPaymentMethod() {
   pointer-events: none;
 }
 
-.expense-label-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+.pm-add-btn {
+  margin-top: 12px;
 }
 
+/* --- Full-Width Single-Line Expenses Card --- */
 .expense-total {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-weight: 600;
+  font-size: 13px;
+  color: #0d9488;
+  font-weight: 800;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.expense-table-head,
+.expense-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.5fr) 124px 136px 96px minmax(140px, 1.4fr) 34px;
+  align-items: center;
+  gap: 10px;
+}
+
+.expense-table-head.no-tax,
+.expense-row.no-tax {
+  grid-template-columns: minmax(160px, 1.6fr) 130px 146px minmax(150px, 1.5fr) 34px;
+}
+
+.expense-table-head {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-tertiary);
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--border);
 }
 
 .expense-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 10px;
-}
-
-/* Each field gets a real floor (not 0) so a narrower row — browser zoom
-   shrinks the effective viewport the same way a narrower window would —
-   wraps the row onto a second line once it runs out of space, instead of
-   squeezing every input below a legible/tappable size. The amount field in
-   particular used to be the first to go: it had the smallest flex-grow of
-   the three, so it always lost the fight for space first. */
-.expense-row .i1 {
-  flex: 1.4 1.4 160px;
-  min-width: 140px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
 }
 
 .expense-row .i1 :deep(.el-autocomplete),
-.expense-row .i1 :deep(.el-input) {
+.expense-row .i1 :deep(.el-input),
+.expense-row .i2,
+.expense-row .i-cat,
+.expense-row .i-tax,
+.expense-row .i3 {
   width: 100%;
 }
 
-.expense-row .i2 {
-  flex: 0.8 0.8 110px;
-  min-width: 100px;
-}
-
-.expense-row .i3 {
-  flex: 1.6 1.6 160px;
-  min-width: 130px;
-}
-
 .expense-row .remove-row-btn {
-  flex: 0 0 32px;
   width: 32px;
   height: 32px;
 }
@@ -926,7 +1233,7 @@ async function handleAddPaymentMethod() {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 12px;
 }
 
 .add-row-btn {
@@ -934,90 +1241,31 @@ async function handleAddPaymentMethod() {
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  color: var(--accent);
+  color: #0d9488;
   cursor: pointer;
-  font-weight: 600;
-  transition: transform 120ms ease-out;
-}
-
-.add-row-btn:active {
-  transform: scale(0.97);
+  font-weight: 700;
 }
 
 .suggest-tag {
   display: inline-flex;
   align-items: center;
   font-size: 11.5px;
-  color: var(--accent);
-  background: var(--accent-light);
+  font-weight: 600;
+  color: #0d9488;
+  background: rgba(13, 148, 136, 0.1);
   padding: 4px 10px;
   border-radius: 20px;
   cursor: pointer;
-  transition: transform 120ms ease-out;
 }
 
-.suggest-tag:active {
-  transform: scale(0.95);
+.suggest-tag:hover {
+  background: rgba(13, 148, 136, 0.18);
 }
 
-.suggestion-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.suggestion-meta {
-  color: var(--text-tertiary);
-  font-size: 12px;
-}
-
-.cash-stat {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 14px 18px;
-  margin-top: 20px;
-}
-
-.cash-stat .left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--text-secondary);
-}
-
-.cash-stat .label {
-  font-size: 13px;
-}
-
-.cash-stat .value {
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.cash-register-hint {
-  margin: -2px 0 8px;
-  color: var(--text-secondary);
-  font-size: 11px;
-}
-
+/* --- Cash Register Denomination Table (Crisp 13px + Bill/Coin Divider + Float Amount) --- */
 .cash-register-section {
-  padding: 14px 16px;
   min-width: 0;
   overflow: hidden;
-}
-
-.cash-register-section .section-title {
-  margin-bottom: 8px;
-}
-
-.cash-register-layout {
-  display: block;
 }
 
 .cash-register-table {
@@ -1026,75 +1274,98 @@ async function handleAddPaymentMethod() {
 
 .cash-register-row {
   display: grid;
-  grid-template-columns: 82px 84px minmax(0, 1fr);
+  grid-template-columns: 82px 86px minmax(0, 1fr) 92px;
   align-items: center;
   gap: 8px;
-  min-height: 34px;
+  min-height: 38px;
+  padding: 3px 0;
   border-bottom: 1px solid var(--border);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 13px;
 }
 
-.cash-register-table.has-defaults-column .cash-register-row {
-  grid-template-columns: 82px 84px minmax(0, 1fr) 76px;
+.cash-register-row.is-coin-start {
+  border-top: 2px dashed var(--border);
 }
 
 .cash-register-header {
-  min-height: 26px;
+  min-height: 28px;
   color: var(--text-tertiary);
-  font-size: 10px;
+  font-size: 11.5px;
+  font-weight: 700;
 }
 
-.cash-register-row > * {
-  min-width: 0;
+.text-right {
+  text-align: right;
+}
+
+.denom-label {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .cash-register-subtotal {
   color: var(--text-secondary);
   white-space: nowrap;
   text-align: right;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .cash-register-quantity {
-  width: 84px;
+  width: 86px;
 }
 
-.cash-register-quantity :deep(.el-input__inner) {
+.cash-register-quantity :deep(.el-input__inner),
+.cash-register-default :deep(.el-input__inner) {
   text-align: right;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
-.cash-register-default,
-.cash-register-default-empty {
-  width: 76px;
+.cash-register-default-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+.cash-register-default {
+  width: 78px;
+}
+
+.cash-register-float-amt {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0d9488;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
 }
 
 .cash-register-default-empty {
   color: var(--text-tertiary);
-  text-align: center;
-}
-
-.cash-register-default :deep(.el-input__inner) {
   text-align: right;
+  padding-right: 10px;
 }
 
 .cash-register-expected-input {
-  width: 110px;
+  width: 118px;
 }
 
 .cash-register-expected-input :deep(.el-input__inner) {
   text-align: right;
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .cash-register-summary {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 0 10px;
-  margin-top: 10px;
+  gap: 4px 14px;
+  margin-top: 12px;
   background: var(--surface-alt);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 7px 10px;
+  border-radius: 12px;
+  padding: 10px 14px;
 }
 
 .cash-register-summary-row {
@@ -1105,7 +1376,7 @@ async function handleAddPaymentMethod() {
   gap: 4px 8px;
   padding: 4px 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .cash-register-summary-row > span {
@@ -1118,10 +1389,16 @@ async function handleAddPaymentMethod() {
 
 .cash-register-summary-row strong {
   color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cash-register-summary-row.actual {
+  grid-column: 1 / -1;
 }
 
 .cash-register-summary-row.actual strong {
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 800;
 }
 
 .cash-register-status {
@@ -1130,22 +1407,22 @@ async function handleAddPaymentMethod() {
   align-items: center;
   gap: 7px;
   margin-top: 4px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--border);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 700;
 }
 
 .cash-register-status.is-match {
-  color: var(--success, #26966f);
+  color: #059669;
 }
 
 .cash-register-status.is-over {
-  color: var(--warning, #b7791f);
+  color: #b45309;
 }
 
 .cash-register-status.is-short {
-  color: var(--danger, #d14f5a);
+  color: #dc2626;
 }
 
 .cash-register-status.is-empty {
@@ -1155,52 +1432,99 @@ async function handleAddPaymentMethod() {
 .cash-register-carryover {
   grid-column: 1 / -1;
   margin-top: 4px;
-  padding-top: 4px;
-  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 14px;
+}
+
+.cash-register-carryover .cash-register-summary-row.actual {
+  grid-column: auto;
 }
 
 .cash-register-carryover-note {
+  grid-column: 1 / -1;
   margin: 2px 0 0;
-  color: var(--text-secondary);
-  font-size: 11px;
+  color: var(--text-tertiary);
+  font-size: 12px;
 }
 
-@media (max-width: 680px) {
-  .cash-register-row {
-    grid-template-columns: minmax(58px, 1fr) 76px minmax(60px, 1fr);
-  }
-
-  .cash-register-table.has-defaults-column .cash-register-row {
-    grid-template-columns: minmax(50px, 1fr) 64px minmax(50px, 1fr) 64px;
-  }
-
-  .cash-register-quantity {
-    width: 76px;
-  }
-
-  .cash-register-default,
-  .cash-register-default-empty {
-    width: 64px;
-  }
+/* --- Bottom Obsidian Settlement Strip --- */
+.cash-stat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  background: linear-gradient(135deg, #0b1220 0%, #111c2e 68%, #0e222e 100%);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 16px;
+  padding: 16px 22px;
+  margin-top: 16px;
+  color: #f8fafc;
 }
 
-@media (max-width: 520px) {
-  .expense-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 34px;
+.cash-stat .left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #5eead4;
+}
+
+.cash-stat-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cash-stat .label {
+  font-size: 14px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.cash-stat .formula {
+  font-size: 12px;
+  color: rgba(226, 232, 240, 0.72);
+  font-variant-numeric: tabular-nums;
+}
+
+.cash-stat .value {
+  font-size: 26px;
+  font-weight: 800;
+  color: #2dd4bf;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 760px) {
+  .expense-table-head {
+    display: none;
+  }
+
+  .expense-row,
+  .expense-row.no-tax {
+    grid-template-columns: 1fr 1fr;
     gap: 8px;
   }
 
   .expense-row .i1,
-  .expense-row .i2,
   .expense-row .i3 {
     grid-column: 1 / -1;
   }
 
-  .expense-row > .no-print {
-    grid-column: 2;
-    grid-row: 2 / span 2;
-    align-self: center;
+  .cash-register-row {
+    grid-template-columns: minmax(56px, 1fr) 72px minmax(56px, 1fr) 72px;
+  }
+
+  .cash-register-quantity,
+  .cash-register-default {
+    width: 70px;
+  }
+
+  .cash-register-summary,
+  .cash-register-carryover {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -1209,19 +1533,16 @@ async function handleAddPaymentMethod() {
   .cash-stat {
     box-shadow: none;
     border: 1px solid #ccc;
+    background: #fff !important;
+    color: #111 !important;
   }
 
-  .stat-tile {
-    background: none;
+  .cash-stat .label,
+  .cash-stat .formula,
+  .cash-stat .value {
+    color: #111 !important;
   }
 
-  :deep(.el-input.is-disabled .el-input__wrapper) {
-    background: none;
-  }
-
-  /* Every payment method still prints on screen (so it's there to fill in),
-     but a method nobody used today is just blank noise on paper — cash
-     stays regardless, it's the reconciliation anchor. */
   .pm-zero-print-hide {
     display: none;
   }

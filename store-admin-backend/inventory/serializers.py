@@ -11,14 +11,16 @@ class ProductSerializer(serializers.ModelSerializer):
             'selling_price', 'cost_price', 'low_stock_threshold', 'status', 'note',
         ]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if data.get('jan_code') is None:
+            data['jan_code'] = ''
+        return data
+
     def validate_jan_code(self, value):
-        value = value.strip()
+        value = (value or '').strip()
         if not value:
-            return value
-        # The model's UniqueConstraint has a `condition=`, which MySQL
-        # (unlike Postgres/SQLite) silently refuses to create — see the
-        # W036 system-check warning. Enforced here instead so production
-        # (MySQL) and dev/test (SQLite) behave identically.
+            return None
         request = self.context.get('request')
         organization_id = request.user.organization_id if request else None
         qs = Product.objects.filter(organization_id=organization_id, jan_code=value)

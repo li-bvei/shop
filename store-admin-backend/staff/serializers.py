@@ -22,7 +22,7 @@ class StaffMemberSerializer(serializers.ModelSerializer):
         model = StaffMember
         fields = [
             'id', 'name', 'branch', 'role', 'work_area', 'phone', 'status',
-            'employment_type', 'hire_date', 'leave_date', 'note', 'wage_setting',
+            'employment_type', 'hire_date', 'leave_date', 'weekly_hours_limit', 'note', 'wage_setting',
         ]
 
     def to_representation(self, instance):

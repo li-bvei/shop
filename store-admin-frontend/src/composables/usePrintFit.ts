@@ -179,10 +179,17 @@ export function usePrintFit(rootRef: Ref<HTMLElement | null | undefined>, option
       await nextFrame()
     }
 
+    const savedScrollX = window.scrollX
+    const savedScrollY = window.scrollY
     try {
       await waitForPrint()
     } finally {
       el.style.zoom = ''
+      // Closing the browser print dialog switches #app back from `@media print`
+      // (`display: none`) to screen layout, which can jolt the scroll offset.
+      // Restore the user's exact viewport position once screen layout settles.
+      window.scrollTo(savedScrollX, savedScrollY)
+      requestAnimationFrame(() => window.scrollTo(savedScrollX, savedScrollY))
     }
   }
 

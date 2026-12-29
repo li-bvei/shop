@@ -13,5 +13,10 @@ class BranchSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Branch
-        fields = ['id', 'code', 'name_zh', 'name_ja']
+        fields = [
+            'id', 'code', 'name_zh', 'name_ja',
+            'enable_morning_split', 'enable_cash_register_count',
+            'enable_tax_invoice', 'enable_report_note',
+            'monthly_revenue_target', 'purchasing_ratio_alert_pct',
+        ]
         extra_kwargs = {'code': {'required': False}}

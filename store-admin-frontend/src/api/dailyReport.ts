@@ -47,6 +47,7 @@ interface DailyReportDto {
   cash_register_counts?: Record<string, number>
   cash_register_float?: Record<string, number>
   cash_remaining?: string | number
+  note?: string
   updated_at: string
 }
 
@@ -67,6 +68,7 @@ function fromDto(dto: DailyReportDto): DailyReportSeed {
       expenses: dto.expenses,
       cashRegisterCounts: dto.cash_register_counts,
       cashRegisterFloat: dto.cash_register_float,
+      note: dto.note ?? '',
     }),
   }
 }
@@ -114,6 +116,7 @@ function toDto(branchId: string, date: string, data: DailyReportFormData) {
         ),
       }
       : {}),
+    note: data.note ?? '',
   }
 }
 
@@ -211,17 +214,10 @@ export interface SaveHistorySnapshotPayload {
   data: DailyReportFormData
 }
 
-/** Append-only — edited_by/saved_at are always set server-side from the
- * authenticated request, never trusted from the client. */
-export async function saveDailyReportHistorySnapshot(payload: SaveHistorySnapshotPayload): Promise<void> {
-  await http.post('/daily-report-history/', {
-    ...(payload.branchId ? { branch: payload.branchId } : {}),
-    date: payload.date,
-    person_in_charge: payload.data.personInCharge ? Number(payload.data.personInCharge) : null,
-    // 売上 is still blank on an in-progress day (null) — the column is NOT
-    // NULL, and a 400 here made a save that had already succeeded look failed.
-    total_revenue: payload.data.totalRevenue ?? 0,
-    cash_remaining: payload.cashRemaining,
-    data: payload.data,
-  })
+/** No-op: DailyReportViewSet now records DailyReportHistory atomically inside
+ * the same transaction as POST/PATCH /api/daily-reports/ so poor network or
+ * skipped follow-up calls can never drop edit history. Kept as an exported
+ * async stub so existing call sites stay untouched. */
+export async function saveDailyReportHistorySnapshot(_payload: SaveHistorySnapshotPayload): Promise<void> {
+  return Promise.resolve()
 }

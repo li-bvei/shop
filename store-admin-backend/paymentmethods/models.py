@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.db import models
 
 
@@ -34,6 +36,10 @@ class PaymentMethodDef(models.Model):
     # '' for an ordinary hand-entered method; AUTO_PREVIOUS_SHORTAGE for the
     # auto-calculated 昨日不足分 row (amount comes from the previous day).
     auto_source = models.CharField(max_length=30, blank=True, default='')
+    # Optional settlement commission rate in percent (e.g. 3.24 for 3.24% credit
+    # card fee, 1.98 for PayPay). Always 0.00 for cash. Used to estimate monthly
+    # cashless fees in business analysis / P&L.
+    fee_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('0.00'))
 
     class Meta:
         ordering = ['branch_id', 'sort_order', 'code']
@@ -62,16 +68,34 @@ DEFAULT_METHOD_SPECS = [
     ('previousShortage', 'paymentMethod.previousShortage', 9, False),
 ]
 
+# Clean universal lineup for newly onboarded external Japanese shops — omits
+# original-chain specifics (`osakaCoupon`, `wechat`) while keeping cash,
+# major Japanese cashless options, credit sales, and previous-day shortage.
+STANDARD_METHOD_SPECS = [
+    ('cash', 'paymentMethod.cash', 1, True),
+    ('creditCard', 'paymentMethod.creditCard', 2, False),
+    ('paypay', 'paymentMethod.paypay', 3, False),
+    ('emoney', 'paymentMethod.emoney', 4, False),
+    ('points', 'paymentMethod.points', 5, False),
+    ('onCredit', 'paymentMethod.onCredit', 6, False),
+    ('previousShortage', 'paymentMethod.previousShortage', 7, False),
+]
+
 _AUTO_SOURCE_BY_CODE = {'previousShortage': AUTO_PREVIOUS_SHORTAGE}
 
 
 def seed_default_payment_methods(branch):
-    """The chain's standard starter lineup for a newly created branch —
-    mirrors defaultMethodsFor() in the frontend's mock/paymentMethods.ts."""
+    """Seed the starter payment-method lineup for a newly created branch.
+
+    Tenants with `business_type` set (external / self-registered shops) get the
+    clean universal Japanese lineup (`STANDARD_METHOD_SPECS`); legacy tenants
+    without `business_type` keep `DEFAULT_METHOD_SPECS` for backward
+    compatibility with existing data and import scripts."""
+    specs = STANDARD_METHOD_SPECS if getattr(branch.organization, 'business_type', '') else DEFAULT_METHOD_SPECS
     PaymentMethodDef.objects.bulk_create(
         PaymentMethodDef(
             branch=branch, code=code, i18n_key=i18n_key, sort_order=sort_order, protected=protected,
             auto_source=_AUTO_SOURCE_BY_CODE.get(code, ''),
         )
-        for code, i18n_key, sort_order, protected in DEFAULT_METHOD_SPECS
+        for code, i18n_key, sort_order, protected in specs
     )

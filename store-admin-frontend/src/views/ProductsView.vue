@@ -3,7 +3,9 @@ import { apiErrorText } from '@/api/http'
 import { onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules, type InputInstance } from 'element-plus'
-import { Plus, Edit, Delete, Search } from '@element-plus/icons-vue'
+import { Plus, Edit, Delete, Search, Upload } from '@element-plus/icons-vue'
+import CsvBulkImportDialog from '@/components/CsvBulkImportDialog.vue'
+import { useAuthStore } from '@/stores/auth'
 import {
   fetchProducts,
   createProduct,
@@ -16,6 +18,8 @@ import { toHalfWidth } from '@/utils/numericInput'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 
 const { t } = useI18n()
+const auth = useAuthStore()
+const bulkImportOpen = ref(false)
 
 const products = ref<Product[]>([])
 const keyword = ref('')
@@ -158,7 +162,8 @@ async function handleDelete(row: Product) {
             class="search-input"
             clearable
           />
-          <el-button type="primary" :icon="Plus" @click="openCreate">{{ t('products.add') }}</el-button>
+          <el-button v-if="!auth.isReadOnly" :icon="Upload" @click="bulkImportOpen = true">{{ t('products.bulkImportBtn') }}</el-button>
+          <el-button v-if="!auth.isReadOnly" type="primary" :icon="Plus" @click="openCreate">{{ t('products.add') }}</el-button>
         </div>
       </div>
 
@@ -170,7 +175,7 @@ async function handleDelete(row: Product) {
         <el-table-column :label="t('products.sellingPrice')" width="110" align="right">
           <template #default="{ row }">{{ formatCurrency(row.sellingPrice) }}</template>
         </el-table-column>
-        <el-table-column :label="t('products.lowStockThreshold')" width="110">
+        <el-table-column v-if="auth.hasFeature('inventory')" :label="t('products.lowStockThreshold')" width="110">
           <template #default="{ row }">{{ row.lowStockThreshold ?? '—' }}</template>
         </el-table-column>
         <el-table-column :label="t('products.status')" width="90">
@@ -180,7 +185,7 @@ async function handleDelete(row: Product) {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="110" fixed="right">
+        <el-table-column v-if="!auth.isReadOnly" :label="t('common.actions')" width="110" fixed="right">
           <template #default="{ row }">
             <el-button circle text :icon="Edit" size="small" @click="openEdit(row)" />
             <el-button circle text :icon="Delete" size="small" @click="handleDelete(row)" />
@@ -219,7 +224,7 @@ async function handleDelete(row: Product) {
           </el-form-item>
         </div>
         <div class="field-pair">
-          <el-form-item :label="t('products.lowStockThreshold')">
+          <el-form-item v-if="auth.hasFeature('inventory')" :label="t('products.lowStockThreshold')">
             <el-input-number v-model="form.lowStockThreshold" :min="0" style="width: 100%" />
           </el-form-item>
           <el-form-item :label="t('products.status')">
@@ -238,6 +243,7 @@ async function handleDelete(row: Product) {
         <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
+    <CsvBulkImportDialog v-model="bulkImportOpen" kind="products" @imported="refreshSilently" />
   </div>
 </template>
 

@@ -3,26 +3,43 @@ import { apiErrorText } from '@/api/http'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { Plus, Edit, Delete, EditPen, Download, Refresh } from '@element-plus/icons-vue'
+import { Plus, Edit, Delete, EditPen, Download, Refresh, Upload } from '@element-plus/icons-vue'
+import { downloadZenginkyoCsv } from '@/api/v2'
+import CsvBulkImportDialog from '@/components/CsvBulkImportDialog.vue'
 import {
   fetchSuppliers,
   createSupplier,
   updateSupplier,
   deleteSupplier,
   setSupplierPayableOverride,
+  setSupplierPaymentStatus,
   type Supplier,
 } from '@/api/suppliers'
+import { TAX_RATES, type TaxRate } from '@/utils/accounting'
 import { useBranchStore } from '@/stores/branches'
 import { useAuthStore } from '@/stores/auth'
 import { formatCurrency, currentMonthJst, todayJst, branchDisplayName } from '@/utils/format'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { parseNumericText, sanitizeNumericText } from '@/utils/numericInput'
-import { renderOffscreenToPdf } from '@/utils/pdfExport'
+import { fetchOrganization, type OrganizationInfo } from '@/api/accounts'
+import {
+  ECO_THEME_A,
+  buildApprovalStampBar,
+  buildReportContinuationHeader,
+  buildReportHeader,
+  el,
+  estimateUnshrunkHeightPx,
+  renderOffscreenPagesToPdf,
+  type DocumentIssuerMeta,
+} from '@/utils/pdfExport'
 
 const { t, locale } = useI18n()
 const branchStore = useBranchStore()
 const auth = useAuthStore()
-const isAdmin = computed(() => auth.role === 'admin')
+const canSelectBranch = computed(() => auth.role === 'admin' || auth.role === 'accountant')
+const showTax = computed(() => auth.hasFeature('tax'))
+const bulkImportOpen = ref(false)
+const downloadingZenginkyo = ref(false)
 
 const suppliers = ref<Supplier[]>([])
 const { loading, run } = useDelayedLoading()
@@ -48,6 +65,8 @@ const form = reactive({
   accountType: '',
   accountNumber: '',
   accountHolderFurigana: '',
+  invoiceNumber: '',
+  defaultTaxRate: '' as TaxRate,
   note: '',
 })
 
@@ -78,11 +97,11 @@ function bankSummary(supplier: Supplier) {
 // showing when that total isn't already scoped to one branch, i.e. admin
 // viewing "全部分店". monthlyPayable's own aggregate stays the single source
 // of truth for the amount; this is purely a read-only breakdown of it.
-const showBranchBreakdown = computed(() => isAdmin.value && !selectedBranchId.value)
+const showBranchBreakdown = computed(() => canSelectBranch.value && !selectedBranchId.value)
 // A manual payable belongs to one branch, so it can only be set with a branch
 // chosen (the server refuses one for "all branches" — it used to just fail).
 // The all-branch total already includes each branch's manual figure.
-const canEditPayable = computed(() => !isAdmin.value || !!selectedBranchId.value)
+const canEditPayable = computed(() => !auth.isReadOnly && (!canSelectBranch.value || !!selectedBranchId.value))
 
 function storeBranchLabel(branchId: string) {
   return branchDisplayName(branchStore.list.find((b) => b.id === branchId), locale.value, branchId)
@@ -111,105 +130,231 @@ async function refreshSilently() {
 }
 
 const downloading = ref(false)
-
-// A4 at 96dpi is ~794px wide; rendering the offscreen node at that width
-// (scaled up 2x by html2canvas itself for crispness) keeps 1px in this
-// layout roughly equal to 1px on the printed page, so font/row sizing
-// below can be reasoned about directly in page terms.
+const orgInfo = ref<OrganizationInfo | null>(null)
 const PDF_PAGE_WIDTH_PX = 794
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  styles: Partial<CSSStyleDeclaration>,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag)
-  Object.assign(node.style, styles)
-  if (text !== undefined) node.textContent = text
-  return node
-}
 
 function monthTitle(month: string) {
   const [year, monthNum] = month.split('-')
-  return `${year}年${Number(monthNum)}月材料費`
+  return `${year}年${Number(monthNum)}月 ${t('suppliers.pdfTitleSuffix')}`
 }
 
 async function handleDownload() {
   downloading.value = true
   try {
+    if (!orgInfo.value) {
+      orgInfo.value = await fetchOrganization().catch(() => null)
+    }
     // Suppliers with nothing owed this month just pad out the sheet.
     const rows = suppliers.value.filter((s) => payableFor(s) !== 0)
+    const scopeBranch = selectedBranchId.value
+      ? storeBranchLabel(selectedBranchId.value)
+      : t('purchasing.allBranches')
+    const org = orgInfo.value
+    const issuer: DocumentIssuerMeta = {
+      orgName: org ? (locale.value === 'ja' ? org.nameJa : org.nameZh) : '',
+      branchName: scopeBranch,
+      postalCode: org?.postalCode,
+      address: org?.address,
+      phone: org?.phone,
+      invoiceNumber: showTax.value ? org?.invoiceNumber : undefined,
+      representative: org?.representative || auth.displayName || auth.account,
+      printedAt: todayJst(),
+    }
+    const titleText = monthTitle(selectedMonth.value)
+    const docType = t('suppliers.pdfDocType')
+    const threshold = estimateUnshrunkHeightPx(PDF_PAGE_WIDTH_PX)
+    issuer.englishSubtitle = 'SUPPLIER PAYMENT SCHEDULE'
+    issuer.periodText = selectedMonth.value
 
-    await renderOffscreenToPdf(`${t('suppliers.pdfFilePrefix')}-${todayJst()}`, PDF_PAGE_WIDTH_PX, (root) => {
-      root.style.padding = '28px 32px'
-      root.style.fontFamily = '"Hiragino Sans", "Microsoft YaHei", sans-serif'
-      root.style.color = '#1a1a1a'
+    const grandTotal = rows.reduce((sum, s) => sum + payableFor(s), 0)
+    const paidTotal = rows.filter((s) => s.paymentStatus.paid).reduce((sum, s) => sum + payableFor(s), 0)
+    const unpaidTotal = grandTotal - paidTotal
 
-      const header = el('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '14px' })
-      header.appendChild(el('div', { fontSize: '18px', fontWeight: '700' }, monthTitle(selectedMonth.value)))
-      header.appendChild(el('div', { fontSize: '11px', color: '#666' }, todayJst()))
-      root.appendChild(header)
+    const buildSummaryCards = () => {
+      const strip = el('div', {
+        display: 'grid', gridTemplateColumns: '1.2fr 1.2fr 0.8fr', gap: '10px', marginBottom: '14px',
+      })
+      const makeCard = (label: string, val: string, sub: string, accent = false) => {
+        const card = el('div', {
+          border: accent ? `1.5px solid ${ECO_THEME_A.accent}` : `1px solid ${ECO_THEME_A.border}`,
+          borderRadius: '8px', padding: '10px 12px', backgroundColor: '#FFFFFF',
+        })
+        card.appendChild(el('div', { fontSize: '10px', fontWeight: '700', color: ECO_THEME_A.muted, marginBottom: '3px', whiteSpace: 'nowrap' }, label))
+        card.appendChild(el('div', {
+          fontSize: '19px', fontWeight: '800', color: accent ? ECO_THEME_A.accent : ECO_THEME_A.ink,
+          fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+        }, val))
+        if (sub) card.appendChild(el('div', { fontSize: '10px', color: ECO_THEME_A.muted, marginTop: '2px', whiteSpace: 'nowrap' }, sub))
+        return card
+      }
+      strip.appendChild(makeCard(t('suppliers.totalRow'), formatCurrency(grandTotal), '', true))
+      strip.appendChild(makeCard(
+        `${t('suppliers.unpaid')} / ${t('suppliers.paid')}`,
+        formatCurrency(unpaidTotal),
+        `${t('suppliers.paid')}：${formatCurrency(paidTotal)}`,
+      ))
+      strip.appendChild(makeCard(t('suppliers.name'), `${rows.length} 件`, `${rows.filter((s) => s.paymentStatus.paid).length} / ${rows.length} ${t('suppliers.paid')}`))
+      return strip
+    }
 
-      const table = el('table', { width: '100%', borderCollapse: 'collapse', fontSize: '10px', tableLayout: 'fixed' })
-      const columns: [string, string][] = [
-        [t('suppliers.name'), '22%'],
-        [t('suppliers.contact'), '10%'],
-        [t('suppliers.phone'), '13%'],
-        [t('suppliers.bankAccount'), '42%'],
-        [t('suppliers.monthlyPayable'), '13%'],
+    const buildTableShell = () => {
+      const table = el('table', {
+        width: '100%', borderCollapse: 'collapse', fontSize: '11px',
+        tableLayout: 'fixed', backgroundColor: '#FFFFFF',
+      })
+      const columns: [string, string, 'left' | 'right' | 'center'][] = [
+        ['No.', '4%', 'center'],
+        [t('suppliers.name'), '21%', 'left'],
+        [t('suppliers.contactPhoneCol'), '15%', 'left'],
+        [t('suppliers.bankAccount'), '37%', 'left'],
+        [t('suppliers.paymentStatus'), '9%', 'center'],
+        [t('suppliers.monthlyPayable'), '14%', 'right'],
       ]
-
       const thead = document.createElement('thead')
       const headRow = document.createElement('tr')
-      for (const [label, width] of columns) {
-        const isAmount = label === t('suppliers.monthlyPayable')
+      for (const [label, width, align] of columns) {
         headRow.appendChild(el('th', {
-          width, textAlign: isAmount ? 'right' : 'left', padding: '5px 6px',
-          borderBottom: '1.5px solid #333', fontWeight: '700', whiteSpace: 'nowrap',
+          width, textAlign: align, padding: '7px 6px',
+          borderTop: `1px solid ${ECO_THEME_A.border}`,
+          borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+          backgroundColor: '#FFFFFF', fontWeight: '800', color: ECO_THEME_A.ink, whiteSpace: 'nowrap',
         }, label))
       }
       thead.appendChild(headRow)
       table.appendChild(thead)
-
       const tbody = document.createElement('tbody')
-      rows.forEach((s, index) => {
-        const row = document.createElement('tr')
-        if (index % 2 === 1) row.style.backgroundColor = '#f7f7f7'
-        const cellStyle: Partial<CSSStyleDeclaration> = {
-          padding: '4px 6px', borderBottom: '0.5px solid #ddd', verticalAlign: 'top',
-          whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-        }
-        row.appendChild(el('td', cellStyle, s.name))
-        row.appendChild(el('td', cellStyle, s.contact))
-        row.appendChild(el('td', cellStyle, s.phone))
-
-        // The bank's own kana reading sits in its own small line directly
-        // above the bank name, the way furigana annotates the kanji it
-        // belongs to — not the account holder's reading, which instead
-        // goes right after the bank name on the same line (that's whose
-        // reading it is: the 口座名義, not the bank's). Overflow handling
-        // is set on each line individually (not just the td) so a too-long
-        // line truncates on its own instead of pushing the rest out of view.
-        const lineStyle: Partial<CSSStyleDeclaration> = {
-          whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-        }
-        const bankCell = el('td', { ...cellStyle, whiteSpace: 'normal' })
-        if (s.bankNameFurigana) {
-          bankCell.appendChild(el('div', { ...lineStyle, fontSize: '7px', color: '#888', lineHeight: '1.3' }, s.bankNameFurigana))
-        }
-        const bankNameLine = [s.bankName, s.accountHolderFurigana].filter(Boolean).join(' ')
-        const restLine = [s.branchName, s.accountType, s.accountNumber].filter(Boolean).join(' ')
-        if (bankNameLine) bankCell.appendChild(el('div', lineStyle, bankNameLine))
-        if (restLine) bankCell.appendChild(el('div', lineStyle, restLine))
-        if (!bankNameLine && !restLine) bankCell.appendChild(el('div', lineStyle, '—'))
-        row.appendChild(bankCell)
-
-        row.appendChild(el('td', { ...cellStyle, textAlign: 'right' }, formatCurrency(payableFor(s))))
-        tbody.appendChild(row)
-      })
       table.appendChild(tbody)
-      root.appendChild(table)
-    })
+      return { table, tbody }
+    }
+
+    const buildSupplierRow = (s: Supplier, index: number) => {
+      const row = document.createElement('tr')
+      const cellStyle: Partial<CSSStyleDeclaration> = {
+        padding: '7px 6px', borderBottom: `1px solid ${ECO_THEME_A.hairline}`, verticalAlign: 'top',
+        color: ECO_THEME_A.ink, wordBreak: 'break-word', backgroundColor: '#FFFFFF',
+      }
+
+      row.appendChild(el('td', { ...cellStyle, textAlign: 'center', color: ECO_THEME_A.muted, fontVariantNumeric: 'tabular-nums' }, String(index + 1)))
+
+      const nameCell = el('td', cellStyle)
+      nameCell.appendChild(el('div', { fontWeight: '800', fontSize: '11.5px', lineHeight: '1.35' }, s.name))
+      if (showTax.value && s.invoiceNumber) {
+        nameCell.appendChild(el('div', { fontSize: '9.5px', fontWeight: '600', color: ECO_THEME_A.muted, marginTop: '2px', whiteSpace: 'nowrap' }, `T番号: ${s.invoiceNumber}`))
+      }
+      row.appendChild(nameCell)
+
+      const contactCell = el('td', cellStyle)
+      if (s.contact) contactCell.appendChild(el('div', { fontWeight: '600' }, s.contact))
+      if (s.phone) contactCell.appendChild(el('div', { fontSize: '10px', color: ECO_THEME_A.muted, marginTop: s.contact ? '2px' : '0', whiteSpace: 'nowrap' }, s.phone))
+      if (!s.contact && !s.phone) contactCell.appendChild(el('div', { color: ECO_THEME_A.muted }, '—'))
+      row.appendChild(contactCell)
+
+      const bankCell = el('td', { ...cellStyle, lineHeight: '1.45' })
+      const addBankLine = (lbl: string, val: string) => {
+        if (!val) return
+        const line = el('div', { display: 'flex', gap: '4px', fontSize: '10.5px' })
+        line.appendChild(el('span', { fontWeight: '700', color: ECO_THEME_A.muted, flexShrink: '0', minWidth: '32px' }, lbl))
+        line.appendChild(el('span', { fontWeight: '600', color: ECO_THEME_A.ink, wordBreak: 'break-all' }, val))
+        bankCell.appendChild(line)
+      }
+      const bankVal = [s.bankName, s.bankNameFurigana ? `（${s.bankNameFurigana}）` : ''].filter(Boolean).join(' ')
+      const branchVal = [s.branchName, s.branchNameFurigana ? `（${s.branchNameFurigana}）` : ''].filter(Boolean).join(' ')
+      const accountVal = [s.accountType, s.accountNumber].filter(Boolean).join(' ')
+      addBankLine(t('suppliers.pdfBankLbl'), bankVal)
+      addBankLine(t('suppliers.pdfBranchLbl'), branchVal)
+      addBankLine(t('suppliers.pdfAccountLbl'), accountVal)
+      addBankLine(t('suppliers.pdfHolderLbl'), s.accountHolderFurigana)
+      if (!bankCell.children.length) bankCell.appendChild(el('div', { color: ECO_THEME_A.muted }, '—'))
+      row.appendChild(bankCell)
+
+      const statusCell = el('td', { ...cellStyle, textAlign: 'center', whiteSpace: 'nowrap' })
+      statusCell.appendChild(el('span', {
+        display: 'inline-block',
+        border: `1px solid ${s.paymentStatus.paid ? ECO_THEME_A.accent : ECO_THEME_A.border}`,
+        borderRadius: '999px',
+        padding: '1px 7px',
+        fontSize: '10px',
+        fontWeight: '700',
+        color: s.paymentStatus.paid ? ECO_THEME_A.accent : ECO_THEME_A.muted,
+        backgroundColor: '#FFFFFF',
+      }, s.paymentStatus.paid ? t('suppliers.paid') : t('suppliers.unpaid')))
+      if (s.paymentStatus.paid && s.paymentStatus.paidDate) {
+        statusCell.appendChild(el('div', { fontSize: '9.5px', color: ECO_THEME_A.muted, marginTop: '2px' }, s.paymentStatus.paidDate.slice(5)))
+      }
+      row.appendChild(statusCell)
+
+      row.appendChild(el('td', {
+        ...cellStyle, textAlign: 'right', fontWeight: '800', fontSize: '12px',
+        whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
+      }, formatCurrency(payableFor(s))))
+      return row
+    }
+
+    await renderOffscreenPagesToPdf(`${t('suppliers.pdfFilePrefix')}-${selectedMonth.value}`, PDF_PAGE_WIDTH_PX, (addPage) => {
+      const continuationLabels: HTMLElement[] = []
+      let page = addPage()
+      let pageCount = 1
+      page.appendChild(buildReportHeader(titleText, docType, issuer))
+      page.appendChild(buildSummaryCards())
+      let { table, tbody } = buildTableShell()
+      page.appendChild(table)
+
+      const startNextPage = () => {
+        page = addPage()
+        pageCount += 1
+        const hdr = buildReportContinuationHeader(titleText, docType)
+        continuationLabels.push(hdr.children[1] as HTMLElement)
+        page.appendChild(hdr)
+        ;({ table, tbody } = buildTableShell())
+        page.appendChild(table)
+      }
+
+      rows.forEach((s, idx) => {
+        const tr = buildSupplierRow(s, idx)
+        tbody.appendChild(tr)
+        if (page.scrollHeight > threshold && tbody.children.length > 1) {
+          tbody.removeChild(tr)
+          startNextPage()
+          tbody.appendChild(tr)
+        }
+      })
+
+      const totalRow = document.createElement('tr')
+      const totalLabelCell = el('td', {
+        padding: '9px 8px',
+        borderTop: `2px solid ${ECO_THEME_A.accent}`,
+        borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+        fontWeight: '800', fontSize: '11.5px', color: ECO_THEME_A.ink, backgroundColor: '#FFFFFF',
+      }, `${t('suppliers.totalRow')}（${rows.length}件）　${t('suppliers.paid')}: ${formatCurrency(paidTotal)} ／ ${t('suppliers.unpaid')}: ${formatCurrency(unpaidTotal)}`)
+      totalLabelCell.colSpan = 5
+      totalRow.appendChild(totalLabelCell)
+      totalRow.appendChild(el('td', {
+        padding: '9px 8px',
+        borderTop: `2px solid ${ECO_THEME_A.accent}`,
+        borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+        textAlign: 'right', fontWeight: '800', fontSize: '13.5px', color: ECO_THEME_A.accent,
+        whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', backgroundColor: '#FFFFFF',
+      }, formatCurrency(grandTotal)))
+      tbody.appendChild(totalRow)
+
+      const approval = buildApprovalStampBar(['承認', '確認', '担当'])
+      page.appendChild(approval)
+      if (page.scrollHeight > threshold) {
+        // Keep totalRow + approval stamp bar (and last data row if available) together.
+        page.removeChild(approval)
+        tbody.removeChild(totalRow)
+        const carryRow = tbody.children.length > 1 ? tbody.lastElementChild : null
+        if (carryRow) tbody.removeChild(carryRow)
+        startNextPage()
+        if (carryRow) tbody.appendChild(carryRow)
+        tbody.appendChild(totalRow)
+        page.appendChild(approval)
+      }
+
+      continuationLabels.forEach((label, i) => {
+        label.textContent = `${docType}　${i + 2}/${pageCount}`
+      })
+    }, { colorCrisp: true })
   } finally {
     downloading.value = false
   }
@@ -230,6 +375,8 @@ function resetForm() {
   form.accountType = ''
   form.accountNumber = ''
   form.accountHolderFurigana = ''
+  form.invoiceNumber = ''
+  form.defaultTaxRate = ''
   form.note = ''
 }
 
@@ -253,6 +400,8 @@ function openEdit(row: Supplier) {
   form.accountType = row.accountType
   form.accountNumber = row.accountNumber
   form.accountHolderFurigana = row.accountHolderFurigana
+  form.invoiceNumber = row.invoiceNumber
+  form.defaultTaxRate = row.defaultTaxRate
   form.note = row.note
   dialogVisible.value = true
 }
@@ -332,6 +481,40 @@ async function handleRestoreAutomatic(row: Supplier) {
     ElMessage.error(apiErrorText(error, 'common.saveFailed'))
   }
 }
+
+async function handleDownloadZenginkyo() {
+  downloadingZenginkyo.value = true
+  try {
+    const res = await downloadZenginkyoCsv({
+      month: selectedMonth.value,
+      branchId: selectedBranchId.value || undefined,
+      unpaidOnly: true,
+    })
+    if (res.lossyEncoding) {
+      ElMessage.warning(t('accountingExport.lossyEncodingWarning'))
+    }
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, 'common.unexpectedError'))
+  } finally {
+    downloadingZenginkyo.value = false
+  }
+}
+
+async function handleTogglePaid(row: Supplier) {
+  const nextPaid = !row.paymentStatus.paid
+  try {
+    await setSupplierPaymentStatus(
+      row.id,
+      { paid: nextPaid, paidDate: nextPaid ? todayJst() : null, note: row.paymentStatus.note },
+      selectedMonth.value,
+      selectedBranchId.value || undefined,
+    )
+    ElMessage.success(nextPaid ? t('suppliers.markedPaid') : t('suppliers.markedUnpaid'))
+    await refreshSilently()
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, 'common.saveFailed'))
+  }
+}
 </script>
 
 <template>
@@ -345,7 +528,7 @@ async function handleRestoreAutomatic(row: Supplier) {
             :placeholder="t('purchasing.filterMonth')"
           />
           <el-select
-            v-if="isAdmin" v-model="selectedBranchId" clearable
+            v-if="canSelectBranch" v-model="selectedBranchId" clearable
             :placeholder="t('purchasing.allBranches')" style="width: 150px"
           >
             <el-option
@@ -354,12 +537,21 @@ async function handleRestoreAutomatic(row: Supplier) {
             />
           </el-select>
           <el-button :icon="Download" :loading="downloading" @click="handleDownload">{{ t('common.downloadPdf') }}</el-button>
-          <el-button type="primary" :icon="Plus" @click="openCreate">{{ t('suppliers.add') }}</el-button>
+          <el-button :icon="Download" :loading="downloadingZenginkyo" @click="handleDownloadZenginkyo">{{ t('suppliers.zenginkyoBtn') }}</el-button>
+          <el-button v-if="!auth.isReadOnly" :icon="Upload" @click="bulkImportOpen = true">{{ t('suppliers.bulkImportBtn') }}</el-button>
+          <el-button v-if="!auth.isReadOnly" type="primary" :icon="Plus" @click="openCreate">{{ t('suppliers.add') }}</el-button>
         </div>
       </div>
 
       <el-table v-loading="loading" class="desktop-table" :data="suppliers" :empty-text="t('suppliers.empty')">
-        <el-table-column prop="name" :label="t('suppliers.name')" min-width="150" />
+        <el-table-column :label="t('suppliers.name')" min-width="150">
+          <template #default="{ row }">
+            <div>{{ row.name }}</div>
+            <div v-if="showTax && row.invoiceNumber" style="font-size: 11px; color: var(--text-tertiary)">
+              {{ row.invoiceNumber }}
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column v-if="showBranchBreakdown" :label="t('suppliers.branchBreakdown')" min-width="170">
           <template #default="{ row }">
             <div v-if="row.branchPayables.length" class="branch-payable-list">
@@ -395,7 +587,24 @@ async function handleRestoreAutomatic(row: Supplier) {
             </div>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="110" fixed="right">
+        <el-table-column :label="t('suppliers.paymentStatus')" width="135">
+          <template #default="{ row }">
+            <el-button
+              size="small"
+              :type="row.paymentStatus.paid ? 'success' : 'info'"
+              :plain="!row.paymentStatus.paid"
+              :disabled="auth.isReadOnly"
+              round
+              @click="handleTogglePaid(row)"
+            >
+              {{ row.paymentStatus.paid ? t('suppliers.paid') : t('suppliers.unpaid') }}
+            </el-button>
+            <div v-if="row.paymentStatus.paid && row.paymentStatus.paidDate" style="font-size: 11px; color: var(--text-tertiary); margin-top: 2px">
+              {{ row.paymentStatus.paidDate }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="!auth.isReadOnly" :label="t('common.actions')" width="96">
           <template #default="{ row }">
             <el-button circle text :icon="Edit" size="small" @click="openEdit(row)" />
             <el-button circle text :icon="Delete" size="small" @click="handleDelete(row)" />
@@ -432,6 +641,16 @@ async function handleRestoreAutomatic(row: Supplier) {
               v-if="isManual(row)" circle text :icon="Refresh" size="small"
               :title="t('suppliers.restoreAutomatic')" @click="handleRestoreAutomatic(row)"
             />
+            <el-button
+              size="small"
+              :type="row.paymentStatus.paid ? 'success' : 'info'"
+              :plain="!row.paymentStatus.paid"
+              round
+              style="margin-left: auto"
+              @click="handleTogglePaid(row)"
+            >
+              {{ row.paymentStatus.paid ? t('suppliers.paid') : t('suppliers.unpaid') }}
+            </el-button>
           </div>
           <div v-if="showBranchBreakdown" class="supplier-card-branches">
             <span class="supplier-card-branches-label">{{ t('suppliers.branchBreakdown') }}</span>
@@ -507,6 +726,21 @@ async function handleRestoreAutomatic(row: Supplier) {
         <el-form-item :label="t('suppliers.accountHolderFurigana')">
           <el-input v-model="form.accountHolderFurigana" :placeholder="t('suppliers.accountHolderFuriganaPlaceholder')" />
         </el-form-item>
+        <div v-if="showTax" class="field-pair">
+          <el-form-item :label="t('suppliers.invoiceNumber')">
+            <el-input v-model="form.invoiceNumber" placeholder="T1234567890123" maxlength="14" />
+          </el-form-item>
+          <el-form-item :label="t('suppliers.defaultTaxRate')">
+            <el-select v-model="form.defaultTaxRate" clearable :placeholder="t('accounting.taxRateOptional')" style="width: 100%">
+              <el-option
+                v-for="rate in TAX_RATES"
+                :key="rate"
+                :value="rate"
+                :label="t(`accounting.taxRates.${rate}`)"
+              />
+            </el-select>
+          </el-form-item>
+        </div>
         <el-form-item :label="t('suppliers.note')">
           <el-input v-model="form.note" type="textarea" :rows="2" />
         </el-form-item>
@@ -516,6 +750,7 @@ async function handleRestoreAutomatic(row: Supplier) {
         <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
+    <CsvBulkImportDialog v-model="bulkImportOpen" kind="suppliers" @imported="refreshSilently" />
   </div>
 </template>
 

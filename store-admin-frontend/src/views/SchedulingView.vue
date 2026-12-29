@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import NumberInput from '@/components/NumberInput.vue'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Edit, Printer, Download, Plus } from '@element-plus/icons-vue'
+import { ArrowLeft, ArrowRight, Delete, Edit, Printer, Download, Plus, Search, Clock } from '@element-plus/icons-vue'
 import {
   fetchSchedulePeriods,
   createSchedulePeriod,
@@ -22,30 +21,27 @@ import {
   updateShiftTemplate,
   deleteShiftTemplate,
   SHIFT_TEMPLATE_COLORS,
-  fetchActualWorkRecords,
-  updateActualWorkRecord,
-  deleteActualWorkRecord,
-  bulkConfirmActualWorkRecords,
-  lockActualWorkRecord,
-  unlockActualWorkRecord,
   type SchedulePeriod,
   type ShiftRecord,
   type AvailabilityRequestRecord,
   type BranchScheduleSetting,
   type ShiftTemplate,
   type ShiftTemplateInput,
-  type ActualWorkRecord,
 } from '@/api/scheduling'
+import { fetchOrganization } from '@/api/accounts'
 import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
 import { ApiError, apiErrorText } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
-import { branchDisplayName, currentMonthJst } from '@/utils/format'
+import { branchDisplayName, currentMonthJst, formatMonthKanji, todayJst } from '@/utils/format'
 import { reconcileScheduleSave, type ScheduleSaveOutcome } from '@/utils/scheduleSaveResults'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { usePrintFit } from '@/composables/usePrintFit'
 import { confirmDiscardChanges, useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
-import { downloadTableExcel } from '@/utils/excelExport'
+import {
+  ECO_THEME_B, buildApprovalStampBar, buildReportContinuationHeader, el,
+  estimateUnshrunkHeightPx, renderOffscreenPagesToPdf,
+} from '@/utils/pdfExport'
 import { endsNextDay, formatHours, paidMinutes, shiftTimesError, type ShiftTimes } from '@/utils/shiftTime'
 
 const { t, locale } = useI18n()
@@ -70,7 +66,6 @@ function employeeName(id: string) {
 // older one landing last used to show another month's (or store's) shifts.
 let staffLoadSeq = 0
 let gridLoadSeq = 0
-let actualLoadSeq = 0
 
 async function loadStaff() {
   if (!activeBranchId.value) return
@@ -82,7 +77,6 @@ async function loadStaff() {
 async function handleGenerateActualRecords(period: SchedulePeriod) {
   const result = await generateActualRecords(period.id)
   ElMessage.success(t('scheduling.generateActualRecordsResult', { created: result.created, total: result.totalShifts }))
-  await loadActualRecords()
 }
 
 // ---- Monthly grid ----------------------------------------------------------
@@ -121,11 +115,6 @@ const weekdayShortNames = computed(() => t('common.weekdayShort').split(','))
 
 function monthFirstDay(monthStr: string) {
   return `${monthStr}-01`
-}
-
-function monthLastDay(monthStr: string) {
-  const [y, m] = parseYearMonth(monthStr)
-  return `${monthStr}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`
 }
 
 function parseYearMonth(monthStr: string): [number, number] {
@@ -290,7 +279,7 @@ watch(gridMonth, async (_newVal, oldVal) => {
       return
     }
   }
-  await Promise.all([loadGrid(), loadActualRecords()])
+  await loadGrid()
 })
 
 const dirtyCount = computed(() => {
@@ -321,6 +310,574 @@ function handleCellClick(employeeId: string, date: string) {
   }
   const tpl = templateById.value.get(brush.value)
   if (tpl) setCell(employeeId, date, shiftFromTemplate(tpl))
+}
+
+// Drag-to-paint: hold mouse button and sweep horizontally across days to paint
+// a full week in one gesture (active whenever a shift template or 'off' brush is selected).
+const isPainting = ref(false)
+function stopPainting() { isPainting.value = false }
+
+function handleCellMouseDown(employeeId: string, date: string) {
+  if (brush.value === 'edit') {
+    openCellEditor(employeeId, date)
+    return
+  }
+  isPainting.value = true
+  handleCellClick(employeeId, date)
+}
+
+function handleCellMouseEnter(employeeId: string, date: string) {
+  if (!isPainting.value || brush.value === 'edit') return
+  handleCellClick(employeeId, date)
+}
+
+// ---- Large-team filters, Week / Half-Month / Month range & Gantt ----------
+
+type ViewRange = 'week' | 'firstHalf' | 'secondHalf' | 'month'
+const todayDayNum = Number(todayJst().slice(8, 10)) || 1
+const viewRange = ref<ViewRange>(todayDayNum <= 15 ? 'firstHalf' : 'secondHalf')
+const weekIndex = ref(0)
+const areaFilter = ref<'all' | 'hall' | 'kitchen'>('all')
+const staffKeyword = ref('')
+
+const monthWeeks = computed(() => {
+  const weeks: GridDay[][] = []
+  let current: GridDay[] = []
+  for (const d of gridDays.value) {
+    // Split on Monday (weekdayIdx === 1) if current already has days
+    if (d.weekdayIdx === 1 && current.length) {
+      weeks.push(current)
+      current = []
+    }
+    current.push(d)
+  }
+  if (current.length) weeks.push(current)
+  return weeks
+})
+
+watch(gridDays, () => {
+  if (weekIndex.value >= monthWeeks.value.length) weekIndex.value = 0
+})
+
+const visibleDays = computed<GridDay[]>(() => {
+  if (viewRange.value === 'firstHalf') return gridDays.value.filter((d) => d.day <= 15)
+  if (viewRange.value === 'secondHalf') return gridDays.value.filter((d) => d.day >= 16)
+  if (viewRange.value === 'week') return monthWeeks.value[weekIndex.value] ?? gridDays.value.slice(0, 7)
+  return gridDays.value
+})
+
+const filteredStaff = computed(() => {
+  const kw = staffKeyword.value.trim().toLowerCase()
+  return staffList.value.filter((s) => {
+    if (areaFilter.value !== 'all' && s.workArea !== areaFilter.value) return false
+    if (kw && !s.name.toLowerCase().includes(kw) && !s.role.toLowerCase().includes(kw)) return false
+    return true
+  })
+})
+
+function availabilityFor(employeeId: string, date: string): AvailabilityRequestRecord | undefined {
+  return gridAvailability.value.find((a) => a.employeeId === employeeId && a.workDate === date)
+}
+
+function shiftCoversHour(shift: CellShift, hour: number): boolean {
+  const startM = Number(shift.start.slice(0, 2)) * 60 + Number(shift.start.slice(3, 5))
+  let endM = Number(shift.end.slice(0, 2)) * 60 + Number(shift.end.slice(3, 5))
+  if (shift.crossesMidnight || endM <= startM) endM += 24 * 60
+  const slotStart = hour * 60
+  return startM < slotStart + 60 && endM > slotStart
+}
+
+function dayCoverageSummary(date: string) {
+  let total = 0
+  let lunch = 0
+  let dinner = 0
+  for (const emp of filteredStaff.value) {
+    const shift = getCell(emp.id, date).shift
+    if (!shift) continue
+    total += 1
+    if (shiftCoversHour(shift, 12) || shiftCoversHour(shift, 13)) lunch += 1
+    if (shiftCoversHour(shift, 18) || shiftCoversHour(shift, 19) || shiftCoversHour(shift, 20)) dinner += 1
+  }
+  return { total, lunch, dinner }
+}
+
+function employeeVisibleMinutes(employeeId: string) {
+  let minutes = 0
+  for (const d of visibleDays.value) {
+    const shift = getCell(employeeId, d.date).shift
+    if (shift) minutes += paidMinutes(shift)
+  }
+  return minutes
+}
+
+// Weekly hours limit check (e.g. 28h cap for international students in Japan)
+function employeeMaxWeekHours(employeeId: string): number {
+  let maxH = 0
+  for (const wk of monthWeeks.value) {
+    let mins = 0
+    for (const d of wk) {
+      const sh = getCell(employeeId, d.date).shift
+      if (sh) mins += paidMinutes(sh)
+    }
+    maxH = Math.max(maxH, mins / 60)
+  }
+  return Math.round(maxH * 10) / 10
+}
+
+function exceedsWeeklyLimit(emp: StaffMember): boolean {
+  if (!emp.weeklyHoursLimit) return false
+  return employeeMaxWeekHours(emp.id) > emp.weeklyHoursLimit
+}
+
+function copyPreviousWeek() {
+  if (viewRange.value !== 'week' || weekIndex.value <= 0) return
+  const prevWeek = monthWeeks.value[weekIndex.value - 1] ?? []
+  const curWeek = monthWeeks.value[weekIndex.value] ?? []
+  const byDow = new Map<number, string>()
+  for (const d of prevWeek) byDow.set(d.weekdayIdx, d.date)
+  let changed = 0
+  for (const emp of filteredStaff.value) {
+    for (const d of curWeek) {
+      const srcDate = byDow.get(d.weekdayIdx)
+      if (!srcDate) continue
+      const srcShift = getCell(emp.id, srcDate).shift
+      const next = srcShift ? { ...srcShift } : null
+      if (!sameShift(getCell(emp.id, d.date).shift, next)) {
+        setCell(emp.id, d.date, next)
+        changed += 1
+      }
+    }
+  }
+  ElMessage.success(changed ? t('scheduling.appliedNotSaved') : t('scheduling.noChangesCopied'))
+}
+
+function adoptAvailability() {
+  const defaultTpl = activeTemplates.value[0]
+  if (!defaultTpl) {
+    ElMessage.warning(t('scheduling.noTemplatesYet'))
+    return
+  }
+  let filled = 0
+  for (const emp of filteredStaff.value) {
+    for (const d of visibleDays.value) {
+      if (getCell(emp.id, d.date).shift) continue
+      const av = availabilityFor(emp.id, d.date)
+      if (av && av.availability === 'available') {
+        setCell(emp.id, d.date, shiftFromTemplate(defaultTpl))
+        filled += 1
+      }
+    }
+  }
+  ElMessage.success(t('scheduling.adoptedAvailability', { n: filled }))
+}
+
+// Single-day 24h Gantt Timeline Drawer
+const timelineDate = ref<string | null>(null)
+const TIMELINE_HOURS = Array.from({ length: 18 }, (_, i) => i + 8) // 08:00..25:00
+
+const timelineRows = computed(() => {
+  if (!timelineDate.value) return []
+  const dateStr = timelineDate.value
+  return filteredStaff.value
+    .map((emp) => ({ emp, shift: getCell(emp.id, dateStr).shift }))
+    .filter((item): item is { emp: StaffMember; shift: CellShift } => !!item.shift)
+})
+
+function timelineBarStyle(shift: CellShift) {
+  const startM = Number(shift.start.slice(0, 2)) * 60 + Number(shift.start.slice(3, 5))
+  let endM = Number(shift.end.slice(0, 2)) * 60 + Number(shift.end.slice(3, 5))
+  if (shift.crossesMidnight || endM <= startM) endM += 24 * 60
+  const minM = 8 * 60
+  const spanM = 18 * 60
+  const left = Math.max(0, ((startM - minM) / spanM) * 100)
+  const width = Math.min(100 - left, Math.max(3, ((endM - startM) / spanM) * 100))
+  return { left: `${left}%`, width: `${width}%` }
+}
+
+function timelineHourlyCount(hour: number) {
+  return timelineRows.value.filter((r) => shiftCoversHour(r.shift, hour)).length
+}
+
+const todayDateStr = todayJst()
+const gridMonthLabel = computed(() => formatMonthKanji(gridMonth.value))
+const gridMonthNumber = computed(() => Number(gridMonth.value.split('-')[1]) || 1)
+
+function stepGridMonth(delta: number) {
+  gridMonth.value = shiftMonth(gridMonth.value, delta)
+}
+
+const currentWeekSpanLabel = computed(() => {
+  const days = monthWeeks.value[weekIndex.value] ?? []
+  if (!days.length) return ''
+  const first = days[0]!
+  const last = days[days.length - 1]!
+  const m = gridMonthNumber.value
+  return `${m}/${first.day}(${weekdayShortNames.value[first.weekdayIdx]}) ～ ${m}/${last.day}(${weekdayShortNames.value[last.weekdayIdx]})`
+})
+
+const areaCounts = computed(() => ({
+  all: staffList.value.length,
+  hall: staffList.value.filter((s) => s.workArea === 'hall').length,
+  kitchen: staffList.value.filter((s) => s.workArea === 'kitchen').length,
+}))
+
+const activeBrushGuide = computed(() => {
+  if (brush.value === 'edit') return t('scheduling.guideModeEdit')
+  if (brush.value === 'off') return t('scheduling.guideModeOff')
+  const tpl = templateById.value.get(brush.value)
+  if (!tpl) return t('scheduling.guideModeEdit')
+  return t('scheduling.guideModeTemplate', {
+    name: templateLabel(tpl),
+    time: timeRangeLabel(tpl.startTime, tpl.endTime, tpl.crossesMidnight),
+  })
+})
+
+function employeeVisibleDays(employeeId: string) {
+  let count = 0
+  for (const d of visibleDays.value) {
+    if (getCell(employeeId, d.date).shift) count += 1
+  }
+  return count
+}
+
+function employeeMonthDays(employeeId: string) {
+  let count = 0
+  for (const d of gridDays.value) {
+    if (getCell(employeeId, d.date).shift) count += 1
+  }
+  return count
+}
+
+const averageDailyHeadcount = computed(() => {
+  const days = visibleDays.value
+  if (!days.length) return '0.0'
+  const sum = days.reduce((acc, d) => acc + dayCoverageSummary(d.date).total, 0)
+  return (sum / days.length).toFixed(1)
+})
+
+const pdfExporting = ref(false)
+async function handleDownloadSchedulePdf() {
+  pdfExporting.value = true
+  try {
+    const org = await fetchOrganization().catch(() => null)
+    const days = visibleDays.value
+    const staff = filteredStaff.value
+    const branchText = branchLabel(activeBranchId.value)
+    const periodText = viewRange.value === 'week' && currentWeekSpanLabel.value
+      ? `${gridMonthLabel.value} ${currentWeekSpanLabel.value}`
+      : viewRange.value === 'firstHalf'
+        ? `${gridMonthLabel.value} 1日〜15日`
+        : viewRange.value === 'secondHalf'
+          ? `${gridMonthLabel.value} 16日〜月末`
+          : gridMonthLabel.value
+    const docTitle = `${periodText}　${t('scheduling.shiftsTab')}`
+    const isLandscape = days.length > 10
+    const orientation = isLandscape ? 'landscape' : 'portrait'
+    const widthPx = isLandscape ? 1120 : 794
+    const threshold = estimateUnshrunkHeightPx(widthPx, orientation)
+
+    // Minimal pure-line SVG corner botanical ornament (stroke only, zero fill = 100% Eco-Print)
+    const makeCornerSvg = (flipX = false) => {
+      const wrap = el('div', {
+        width: '34px', height: '34px', flexShrink: '0',
+        transform: flipX ? 'scaleX(-1)' : 'none',
+      })
+      wrap.innerHTML = `<svg viewBox="0 0 36 36" width="34" height="34" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M4 30 C4 14 14 4 30 4" stroke="${ECO_THEME_B.secondary}" stroke-width="1.3" stroke-linecap="round"/>
+        <path d="M10 22 C10 15 16 11 22 11 C21 17 16 22 10 22 Z" stroke="${ECO_THEME_B.accent}" stroke-width="1.2" fill="none"/>
+        <path d="M18 14 C21 10 25 8 29 8" stroke="${ECO_THEME_B.secondary}" stroke-width="1" stroke-linecap="round"/>
+      </svg>`
+      return wrap
+    }
+
+    const buildThemeBHeader = () => {
+      const container = el('div', { marginBottom: '12px' })
+
+      // Centered Warm Hospitality Title Banner with double Olive rules & line-art corners
+      const banner = el('div', {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px',
+        paddingBottom: '8px', marginBottom: '10px',
+        borderBottom: `3px double ${ECO_THEME_B.secondary}`,
+      })
+      banner.appendChild(makeCornerSvg(false))
+      const center = el('div', { textAlign: 'center', flex: '1' })
+      center.appendChild(el('div', {
+        fontSize: '9.5px', fontWeight: '700', letterSpacing: '0.22em',
+        color: ECO_THEME_B.secondary, marginBottom: '2px',
+      }, 'STAFF SHIFT SCHEDULE'))
+      center.appendChild(el('div', {
+        fontSize: '20px', fontWeight: '800', letterSpacing: '0.16em',
+        color: ECO_THEME_B.accent, whiteSpace: 'nowrap',
+      }, docTitle))
+      banner.appendChild(center)
+      banner.appendChild(makeCornerSvg(true))
+      container.appendChild(banner)
+
+      // Two rounded pure-white info cards (店舗・会社情報 | 責任者・対象期間)
+      const infoGrid = el('div', {
+        display: 'grid', gridTemplateColumns: '1.25fr 1fr', gap: '12px', marginBottom: '10px',
+      })
+
+      const leftCard = el('div', {
+        border: `1px solid ${ECO_THEME_B.border}`, borderRadius: '8px',
+        padding: '8px 12px', backgroundColor: '#FFFFFF', fontSize: '10.5px', lineHeight: '1.5',
+      })
+      leftCard.appendChild(el('div', {
+        fontSize: '9.5px', fontWeight: '800', color: ECO_THEME_B.secondary,
+        letterSpacing: '0.08em', marginBottom: '3px',
+      }, '店舗・会社情報'))
+      const orgName = org ? (locale.value === 'ja' ? org.nameJa : org.nameZh) : ''
+      leftCard.appendChild(el('div', {
+        fontSize: '12px', fontWeight: '800', color: ECO_THEME_B.accent,
+      }, [orgName, branchText].filter(Boolean).join('　')))
+      const addrLine = [org?.postalCode ? `〒${org.postalCode}` : '', org?.address || ''].filter(Boolean).join(' ')
+      const contactLine = [addrLine, org?.phone ? `TEL: ${org.phone}` : ''].filter(Boolean).join('　')
+      if (contactLine) leftCard.appendChild(el('div', { color: ECO_THEME_B.muted }, contactLine))
+
+      const rightCard = el('div', {
+        border: `1px solid ${ECO_THEME_B.border}`, borderRadius: '8px',
+        padding: '8px 12px', backgroundColor: '#FFFFFF', fontSize: '10.5px', lineHeight: '1.5',
+      })
+      rightCard.appendChild(el('div', {
+        fontSize: '9.5px', fontWeight: '800', color: ECO_THEME_B.secondary,
+        letterSpacing: '0.08em', marginBottom: '3px',
+      }, '責任者・担当者 / 対象期間'))
+      rightCard.appendChild(el('div', {
+        fontWeight: '700', color: ECO_THEME_B.ink, whiteSpace: 'nowrap',
+      }, `責任者：${org?.representative || auth.displayName || auth.account}　｜　作成日：${todayJst()}`))
+      rightCard.appendChild(el('div', {
+        color: ECO_THEME_B.muted, whiteSpace: 'nowrap',
+      }, `対象期間：${periodText}（対象スタッフ ${staff.length} 名）`))
+
+      infoGrid.appendChild(leftCard)
+      infoGrid.appendChild(rightCard)
+      container.appendChild(infoGrid)
+      return container
+    }
+
+    const compactCellText = (cell: GridCell) => {
+      if (!cell.shift) return '休'
+      const tpl = cellTemplate(cell)
+      if (days.length > 16) {
+        // Dense full-month landscape grid: crisp compact short name or 10-15
+        if (tpl?.name) return tpl.name.slice(0, 4)
+        return `${cell.shift.start.slice(0, 2)}-${cell.shift.end.slice(0, 2)}`
+      }
+      return tpl?.name
+        ? `${tpl.name}\n${cell.shift.start}-${cell.shift.end}`
+        : `${cell.shift.start}\n${cell.shift.end}`
+    }
+
+    const buildShell = () => {
+      const table = el('table', {
+        width: '100%', borderCollapse: 'collapse',
+        fontSize: days.length > 16 ? '8.5px' : '10px',
+        tableLayout: 'fixed', backgroundColor: '#FFFFFF',
+      })
+      const thead = document.createElement('thead')
+      const hr = document.createElement('tr')
+      hr.appendChild(el('th', {
+        width: days.length > 16 ? '118px' : '136px',
+        padding: '6px 6px',
+        border: `1px solid ${ECO_THEME_B.border}`,
+        borderBottom: `2px solid ${ECO_THEME_B.accent}`,
+        backgroundColor: '#FFFFFF',
+        textAlign: 'left', fontWeight: '800', color: ECO_THEME_B.accent, whiteSpace: 'nowrap',
+      }, `${t('staff.name')} / ${t('staff.role')}`))
+      for (const d of days) {
+        const isSun = d.weekdayIdx === 0
+        const isSat = d.weekdayIdx === 6
+        const th = el('th', {
+          padding: '4px 1px',
+          border: `1px solid ${ECO_THEME_B.border}`,
+          borderBottom: `2px solid ${ECO_THEME_B.accent}`,
+          backgroundColor: '#FFFFFF',
+          textAlign: 'center', fontWeight: '800',
+          color: isSun ? ECO_THEME_B.weekend : isSat ? ECO_THEME_B.secondary : ECO_THEME_B.accent,
+        })
+        th.appendChild(el('div', { fontSize: days.length > 16 ? '9px' : '10.5px', whiteSpace: 'nowrap' }, String(d.day)))
+        th.appendChild(el('div', { fontSize: '8.5px', fontWeight: '700', whiteSpace: 'nowrap' }, weekdayShortNames.value[d.weekdayIdx] ?? ''))
+        hr.appendChild(th)
+      }
+      hr.appendChild(el('th', {
+        width: '54px', padding: '4px 3px',
+        border: `1px solid ${ECO_THEME_B.border}`,
+        borderBottom: `2px solid ${ECO_THEME_B.accent}`,
+        backgroundColor: '#FFFFFF',
+        textAlign: 'center', fontWeight: '800', color: ECO_THEME_B.accent, whiteSpace: 'nowrap',
+      }, t('scheduling.pdfDaysCol')))
+      hr.appendChild(el('th', {
+        width: '56px', padding: '4px 3px',
+        border: `1px solid ${ECO_THEME_B.border}`,
+        borderBottom: `2px solid ${ECO_THEME_B.accent}`,
+        backgroundColor: '#FFFFFF',
+        textAlign: 'right', fontWeight: '800', color: ECO_THEME_B.accent, whiteSpace: 'nowrap',
+      }, t('scheduling.pdfHoursCol')))
+      thead.appendChild(hr)
+      table.appendChild(thead)
+      const tbody = document.createElement('tbody')
+      table.appendChild(tbody)
+      return { table, tbody }
+    }
+
+    const buildLegendAndNotes = () => {
+      const footerWrap = el('div', {
+        display: 'grid', gridTemplateColumns: '1.35fr 1fr auto', gap: '12px',
+        alignItems: 'stretch', marginTop: '12px',
+      })
+
+      const legendCard = el('div', {
+        border: `1px solid ${ECO_THEME_B.border}`, borderRadius: '8px',
+        padding: '8px 10px', backgroundColor: '#FFFFFF', fontSize: '9.5px', lineHeight: '1.55',
+      })
+      legendCard.appendChild(el('div', {
+        fontWeight: '800', color: ECO_THEME_B.secondary, marginBottom: '4px', fontSize: '10px',
+      }, 'シフト記号・凡例'))
+      const legendItems = el('div', { display: 'flex', flexWrap: 'wrap', gap: '5px 12px', color: ECO_THEME_B.ink })
+      for (const tpl of activeTemplates.value) {
+        const chip = el('span', { whiteSpace: 'nowrap' })
+        chip.appendChild(el('strong', { color: ECO_THEME_B.accent }, `${templateLabel(tpl)}：`))
+        chip.appendChild(document.createTextNode(timeRangeLabel(tpl.startTime, tpl.endTime, tpl.crossesMidnight)))
+        legendItems.appendChild(chip)
+      }
+      const offChip = el('span', { whiteSpace: 'nowrap' })
+      offChip.appendChild(el('strong', { color: ECO_THEME_B.weekend }, '休：'))
+      offChip.appendChild(document.createTextNode(t('scheduling.cellOff')))
+      legendItems.appendChild(offChip)
+      legendCard.appendChild(legendItems)
+
+      const noteCard = el('div', {
+        border: `1px solid ${ECO_THEME_B.border}`, borderRadius: '8px',
+        padding: '8px 10px', backgroundColor: '#FFFFFF', fontSize: '9.5px', minHeight: '58px',
+      })
+      noteCard.appendChild(el('div', {
+        fontWeight: '800', color: ECO_THEME_B.secondary, marginBottom: '4px', fontSize: '10px',
+      }, '備考・連絡事項'))
+      noteCard.appendChild(el('div', {
+        color: ECO_THEME_B.muted, fontSize: '9px',
+      }, '※ シフト変更・交代希望は店長まで事前にご連絡ください。'))
+
+      const sealWrap = buildApprovalStampBar(['承認', '確認', '担当'], ECO_THEME_B.border, ECO_THEME_B.accent)
+      sealWrap.style.marginTop = '0'
+      sealWrap.style.alignItems = 'flex-end'
+
+      footerWrap.appendChild(legendCard)
+      footerWrap.appendChild(noteCard)
+      footerWrap.appendChild(sealWrap)
+      return footerWrap
+    }
+
+    await renderOffscreenPagesToPdf(`schedule-${gridMonth.value}`, widthPx, (addPage) => {
+      const contLabels: HTMLElement[] = []
+      let page = addPage()
+      let pageCount = 1
+      page.appendChild(buildThemeBHeader())
+      let { table, tbody } = buildShell()
+      page.appendChild(table)
+
+      const startNext = () => {
+        page = addPage()
+        pageCount += 1
+        const hdr = buildReportContinuationHeader(docTitle, branchText, ECO_THEME_B.accent)
+        contLabels.push(hdr.children[1] as HTMLElement)
+        page.appendChild(hdr)
+        ;({ table, tbody } = buildShell())
+        page.appendChild(table)
+      }
+
+      staff.forEach((emp) => {
+        const tr = document.createElement('tr')
+        const nameTd = el('td', {
+          padding: '4px 6px', border: `1px solid ${ECO_THEME_B.border}`,
+          backgroundColor: '#FFFFFF', verticalAlign: 'middle',
+        })
+        nameTd.appendChild(el('div', { fontWeight: '800', color: ECO_THEME_B.ink, fontSize: '10px', whiteSpace: 'nowrap' }, emp.name))
+        nameTd.appendChild(el('div', { fontSize: '8.5px', color: ECO_THEME_B.muted, whiteSpace: 'nowrap' }, `${emp.role || t(`staff.workArea${emp.workArea === 'kitchen' ? 'Kitchen' : 'Hall'}`)}`))
+        tr.appendChild(nameTd)
+
+        for (const d of days) {
+          const cell = getCell(emp.id, d.date)
+          const isOff = !cell.shift
+          tr.appendChild(el('td', {
+            padding: '3px 1px',
+            border: `1px solid ${ECO_THEME_B.border}`,
+            backgroundColor: '#FFFFFF',
+            textAlign: 'center',
+            fontWeight: isOff ? '600' : '700',
+            color: isOff ? ECO_THEME_B.weekend : ECO_THEME_B.ink,
+            fontSize: days.length > 16 ? '8px' : '9px',
+            whiteSpace: 'pre-line',
+            lineHeight: '1.25',
+          }, compactCellText(cell)))
+        }
+
+        tr.appendChild(el('td', {
+          padding: '4px 2px', border: `1px solid ${ECO_THEME_B.border}`,
+          backgroundColor: '#FFFFFF', textAlign: 'center',
+          fontWeight: '700', color: ECO_THEME_B.ink, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+        }, `${employeeVisibleDays(emp.id)}日`))
+        tr.appendChild(el('td', {
+          padding: '4px 3px', border: `1px solid ${ECO_THEME_B.border}`,
+          backgroundColor: '#FFFFFF', textAlign: 'right',
+          fontWeight: '800', color: ECO_THEME_B.accent, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+        }, formatHours(employeeVisibleMinutes(emp.id))))
+
+        tbody.appendChild(tr)
+        if (page.scrollHeight > threshold && tbody.children.length > 1) {
+          tbody.removeChild(tr)
+          startNext()
+          tbody.appendChild(tr)
+        }
+      })
+
+      // Daily Headcount Summary Row at bottom of grid
+      const countRow = document.createElement('tr')
+      countRow.appendChild(el('td', {
+        padding: '5px 6px',
+        border: `1px solid ${ECO_THEME_B.border}`,
+        borderTop: `2px solid ${ECO_THEME_B.secondary}`,
+        backgroundColor: '#FFFFFF',
+        fontWeight: '800', color: ECO_THEME_B.secondary, fontSize: '9.5px', whiteSpace: 'nowrap',
+      }, t('scheduling.dailyHeadcountRow')))
+      for (const d of days) {
+        const cov = dayCoverageSummary(d.date).total
+        countRow.appendChild(el('td', {
+          padding: '4px 1px',
+          border: `1px solid ${ECO_THEME_B.border}`,
+          borderTop: `2px solid ${ECO_THEME_B.secondary}`,
+          backgroundColor: '#FFFFFF',
+          textAlign: 'center', fontWeight: '800', fontSize: '9.5px',
+          color: cov === 0 ? ECO_THEME_B.weekend : ECO_THEME_B.accent,
+          fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+        }, String(cov)))
+      }
+      countRow.appendChild(el('td', {
+        padding: '4px 2px', border: `1px solid ${ECO_THEME_B.border}`,
+        borderTop: `2px solid ${ECO_THEME_B.secondary}`, backgroundColor: '#FFFFFF',
+        textAlign: 'center', fontSize: '8.5px', color: ECO_THEME_B.muted, whiteSpace: 'nowrap',
+      }, '日平均'))
+      countRow.appendChild(el('td', {
+        padding: '4px 3px', border: `1px solid ${ECO_THEME_B.border}`,
+        borderTop: `2px solid ${ECO_THEME_B.secondary}`, backgroundColor: '#FFFFFF',
+        textAlign: 'right', fontWeight: '800', color: ECO_THEME_B.secondary,
+        fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+      }, `${averageDailyHeadcount.value}名`))
+      tbody.appendChild(countRow)
+
+      const footerBlock = buildLegendAndNotes()
+      page.appendChild(footerBlock)
+      if (page.scrollHeight > threshold) {
+        page.removeChild(footerBlock)
+        startNext()
+        page.removeChild(table)
+        page.appendChild(footerBlock)
+      }
+
+      contLabels.forEach((l, i) => { l.textContent = `${branchText}　${i + 2}/${pageCount}` })
+    }, { colorCrisp: true, orientation })
+  } finally {
+    pdfExporting.value = false
+  }
 }
 
 // A typed time that happens to equal a template's is shown as that
@@ -378,23 +935,6 @@ function hasAvailabilityConflict(employeeId: string, date: string): boolean {
   return !!avail && avail.availability === 'day_off'
 }
 
-const kitchenStaff = computed(() => staffList.value.filter((employee) => employee.workArea === 'kitchen'))
-const hallStaff = computed(() => staffList.value.filter((employee) => employee.workArea === 'hall'))
-
-// Headcount and paid hours for one area on one day — the two numbers a
-// time-based schedule is judged by, rather than a count per fixed slot.
-function areaDayTotals(date: string, employees: StaffMember[]) {
-  let count = 0
-  let minutes = 0
-  for (const employee of employees) {
-    const shift = getCell(employee.id, date).shift
-    if (!shift) continue
-    count += 1
-    minutes += paidMinutes(shift)
-  }
-  return { count, minutes }
-}
-
 function employeeMonthMinutes(employeeId: string) {
   let minutes = 0
   for (const d of gridDays.value) {
@@ -402,10 +942,6 @@ function employeeMonthMinutes(employeeId: string) {
     if (shift) minutes += paidMinutes(shift)
   }
   return minutes
-}
-
-function areaMonthMinutes(employees: StaffMember[]) {
-  return employees.reduce((sum, employee) => sum + employeeMonthMinutes(employee.id), 0)
 }
 
 // ---- Batch operations -------------------------------------------------
@@ -568,12 +1104,11 @@ async function saveDraft() {
       if (employeeId && date && grid[employeeId]) grid[employeeId][date] = cell
     }
 
-    // Keep 实际工作确认 in sync with every save, not just after publish —
+    // Keep Attendance records in sync with every save, not just after publish —
     // idempotent (only fills in shifts that don't have a record yet), so
     // this never touches a row a manager has already adjusted.
-    if (reconciled.succeeded > 0) {
+    if (reconciled.succeeded > 0 && auth.hasFeature('attendance')) {
       await generateActualRecords(periodId)
-      await loadActualRecords()
     }
 
     if (failed.length) {
@@ -615,13 +1150,12 @@ async function handlePublishMonth() {
     )
   } catch { return }
   gridPeriod.value = await publishSchedulePeriod(gridPeriod.value.id)
-  // Publishing and seeding the actual-work baseline are one step from the
-  // user's perspective — generate_actual_records is idempotent (keyed on
-  // employee+work_date), so calling it here is always safe, whether this is
-  // the first publish or a republish after adding more shifts.
-  const result = await generateActualRecords(gridPeriod.value.id)
-  await loadActualRecords()
-  ElMessage.success(t('scheduling.publishAndGenerateResult', { created: result.created }))
+  if (auth.hasFeature('attendance')) {
+    const result = await generateActualRecords(gridPeriod.value.id)
+    ElMessage.success(t('scheduling.publishAndGenerateResult', { created: result.created }))
+  } else {
+    ElMessage.success(t('common.savedSuccess'))
+  }
 }
 
 const printRoot = ref<HTMLElement>()
@@ -642,187 +1176,8 @@ async function printGrid() {
   document.title = originalTitle
 }
 
-// ---- Actual work -----------------------------------------------------------
-
-const actualRecords = ref<ActualWorkRecord[]>([])
-const { loading: actualLoading, run: runActualLoad } = useDelayedLoading()
-const selectedActualIds = ref<string[]>([])
-const actualEditDialogVisible = ref(false)
-const actualEditingPlanned = ref<ActualWorkRecord | null>(null)
-const actualEditForm = reactive({
-  id: '', actualStart: '09:00', actualEnd: '18:00', crossesMidnight: false,
-  actualBreakMinutes: 60, absent: false, statutoryHoliday: false, adjustmentReason: '',
-})
-
-function plannedLabel(row: ActualWorkRecord): string {
-  if (row.plannedStart === null || row.plannedEnd === null) return t('scheduling.noShiftLinked')
-  return `${row.plannedStart.slice(0, 5)}-${row.plannedEnd.slice(0, 5)}`
-}
-
-function actualDiffersFromPlanned(row: ActualWorkRecord): boolean {
-  if (row.plannedStart === null) return false
-  if (row.absent) return true
-  return row.actualStart !== row.plannedStart || row.actualEnd !== row.plannedEnd
-    || row.actualBreakMinutes !== row.plannedBreakMinutes
-}
-
-// A record generated straight from a published shift, with no deviation,
-// is already pre-confirmed server-side (see generate_actual_records) — the
-// manager only needs to look at the ones that still need a decision: never
-// linked to a shift (walk-in), still pending, or edited away from plan.
-function needsAttention(row: ActualWorkRecord): boolean {
-  return row.shiftId === null || row.status === 'pending' || actualDiffersFromPlanned(row)
-}
-
-const showOnlyExceptions = ref(true)
-const visibleActualRecords = computed(() => (
-  showOnlyExceptions.value ? actualRecords.value.filter(needsAttention) : actualRecords.value
-))
-const exceptionCount = computed(() => actualRecords.value.filter(needsAttention).length)
-
-async function handleDownloadActual() {
-  await downloadTableExcel(
-    `${t('scheduling.actualFilePrefix')}-${branchLabel(activeBranchId.value)}-${gridMonth.value}`,
-    t('scheduling.actualWorkTab'),
-    [
-      { header: t('scheduling.workDate'), key: 'date', width: 14 },
-      { header: t('scheduling.employee'), key: 'employee', width: 14 },
-      { header: t('scheduling.plannedTime'), key: 'planned', width: 16 },
-      { header: t('scheduling.actualStart'), key: 'actualStart', width: 12 },
-      { header: t('scheduling.actualEnd'), key: 'actualEnd', width: 12 },
-      { header: t('scheduling.actualBreakMinutes'), key: 'breakMinutes', width: 12 },
-      // Real numbers (hours), so the column can be summed in Excel.
-      { header: t('scheduling.plannedHours'), key: 'plannedHours', width: 12, numFmt: '0.0' },
-      { header: t('scheduling.workedHours'), key: 'workedHours', width: 12, numFmt: '0.0' },
-      { header: t('scheduling.absent'), key: 'absent', width: 10 },
-      { header: t('scheduling.statutoryHoliday'), key: 'statutoryHoliday', width: 10 },
-      { header: t('common.status'), key: 'status', width: 14 },
-    ],
-    actualRecords.value.map((row) => ({
-      date: row.workDate,
-      employee: employeeName(row.employeeId),
-      planned: plannedLabel(row),
-      actualStart: row.actualStart ?? '—',
-      actualEnd: row.actualEnd ?? '—',
-      breakMinutes: row.actualBreakMinutes,
-      plannedHours: row.plannedMinutes === null ? null : row.plannedMinutes / 60,
-      workedHours: row.workedMinutes / 60,
-      absent: row.absent ? '✓' : '',
-      statutoryHoliday: row.statutoryHoliday ? '✓' : '',
-      status: t(`scheduling.actualStatus.${row.status}`),
-    })),
-    'landscape',
-  )
-}
-
-async function loadActualRecords() {
-  if (!activeBranchId.value) return
-  const seq = ++actualLoadSeq
-  await runActualLoad(async () => {
-    const rows = await fetchActualWorkRecords({
-      branchId: activeBranchId.value,
-      dateFrom: monthFirstDay(gridMonth.value),
-      dateTo: monthLastDay(gridMonth.value),
-    })
-    if (seq === actualLoadSeq) actualRecords.value = rows
-  })
-}
-
-function openEditActual(row: ActualWorkRecord) {
-  actualEditingPlanned.value = row
-  actualEditForm.id = row.id
-  actualEditForm.actualStart = row.actualStart ?? '09:00'
-  actualEditForm.actualEnd = row.actualEnd ?? '18:00'
-  actualEditForm.crossesMidnight = row.crossesMidnight
-  actualEditForm.actualBreakMinutes = row.actualBreakMinutes
-  actualEditForm.absent = row.absent
-  actualEditForm.statutoryHoliday = row.statutoryHoliday
-  actualEditForm.adjustmentReason = row.adjustmentReason
-  actualEditDialogVisible.value = true
-}
-
-async function handleSaveActual() {
-  try {
-    await updateActualWorkRecord(actualEditForm.id, {
-      actualStart: actualEditForm.absent ? null : actualEditForm.actualStart,
-      actualEnd: actualEditForm.absent ? null : actualEditForm.actualEnd,
-      crossesMidnight: actualEditForm.crossesMidnight,
-      actualBreakMinutes: actualEditForm.actualBreakMinutes ?? 0,
-      absent: actualEditForm.absent,
-      statutoryHoliday: actualEditForm.statutoryHoliday,
-      adjustmentReason: actualEditForm.adjustmentReason,
-    })
-  } catch (err) {
-    if (err instanceof ApiError && err.messages().some((m) => m.toLowerCase().includes('adjustment_reason') || m.includes('differ from the scheduled shift'))) {
-      ElMessage.error(t('scheduling.validateAdjustmentReason'))
-      return
-    }
-    throw err
-  }
-  ElMessage.success(t('common.savedSuccess'))
-  actualEditDialogVisible.value = false
-  await loadActualRecords()
-}
-
-async function handleDeleteActual(row: ActualWorkRecord) {
-  // A record still linked to a shift gets regenerated by
-  // generate_actual_records on the next draft save (it only fills in gaps,
-  // keyed by employee+date), so a hard delete would silently reappear.
-  // Marking it absent instead is stable — get_or_create never touches an
-  // existing row — and already excludes it from wage calculation.
-  const linked = row.plannedStart !== null
-  try {
-    await ElMessageBox.confirm(
-      t(linked ? 'scheduling.markAbsentConfirm' : 'scheduling.deleteActualConfirm'),
-      t('common.confirm'),
-      { type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel') },
-    )
-  } catch {
-    return
-  }
-  if (linked) {
-    await updateActualWorkRecord(row.id, {
-      actualStart: null, actualEnd: null, crossesMidnight: false, actualBreakMinutes: 0,
-      absent: true, statutoryHoliday: row.statutoryHoliday, adjustmentReason: row.adjustmentReason,
-    })
-  } else {
-    await deleteActualWorkRecord(row.id)
-  }
-  ElMessage.success(t('common.savedSuccess'))
-  await loadActualRecords()
-}
-
-async function handleBulkConfirm() {
-  if (!selectedActualIds.value.length) return
-  const count = await bulkConfirmActualWorkRecords(selectedActualIds.value)
-  ElMessage.success(t('scheduling.bulkConfirmResult', { count }))
-  selectedActualIds.value = []
-  await loadActualRecords()
-}
-
-function handleActualSelectionChange(rows: ActualWorkRecord[]) {
-  selectedActualIds.value = rows.map((r) => r.id)
-}
-
-async function handleLockActual(row: ActualWorkRecord) {
-  await lockActualWorkRecord(row.id)
-  ElMessage.success(t('common.savedSuccess'))
-  await loadActualRecords()
-}
-
-async function handleUnlockActual(row: ActualWorkRecord) {
-  try {
-    const { value } = await ElMessageBox.prompt(t('scheduling.unlockReason'), t('scheduling.unlock'), {
-      confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel'),
-      inputValidator: (v: string) => !!v?.trim() || t('scheduling.validateUnlockReason'),
-    })
-    await unlockActualWorkRecord(row.id, value.trim())
-    ElMessage.success(t('common.savedSuccess'))
-    await loadActualRecords()
-  } catch {
-    // cancelled
-  }
-}
+// Actual work records moved cleanly into AttendanceView.vue so managers have
+// one single authoritative place for attendance & payroll pre-checks.
 
 // ---- Shift templates & attendance rules -------------------------------------
 
@@ -922,14 +1277,19 @@ async function saveRules() {
 
 async function loadAll() {
   await loadStaff()
-  await Promise.all([loadActualRecords(), loadGrid()])
+  await loadGrid()
 }
 
 onMounted(async () => {
+  window.addEventListener('mouseup', stopPainting)
   await branchStore.ensureLoaded()
   if (!isAdmin.value) activeBranchId.value = auth.branchId ?? activeBranchId.value
   else if (!activeBranchId.value) activeBranchId.value = branchStore.list[0]?.id ?? ''
   await loadAll()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('mouseup', stopPainting)
 })
 
 // Switching branch reloads the grid, so unsaved cells would be lost: ask,
@@ -949,206 +1309,311 @@ watch(activeBranchId, async (_next, previous) => {
 <template>
   <div class="scheduling-view">
     <div class="card">
-      <div class="form-header no-print">
-        <el-select v-if="isAdmin" v-model="activeBranchId" style="width: 160px">
-          <el-option v-for="b in branchStore.list" :key="b.id" :value="b.id" :label="branchDisplayName(b, locale)" />
-        </el-select>
-        <span v-else class="branch-badge">{{ branchLabel(activeBranchId) }}</span>
-        <el-date-picker v-model="gridMonth" type="month" value-format="YYYY-MM" style="width: 150px" :clearable="false" />
+      <!-- Senior-Friendly Top Command Deck: Huge Month Stepper + Prominent View Mode Pills + Save/Publish -->
+      <div class="mgr-top-deck no-print">
+        <div class="mgr-deck-left">
+          <el-select v-if="isAdmin" v-model="activeBranchId" class="branch-select">
+            <el-option v-for="b in branchStore.list" :key="b.id" :value="b.id" :label="branchDisplayName(b, locale)" />
+          </el-select>
+          <span v-else class="branch-badge branch-badge-lg">{{ branchLabel(activeBranchId) }}</span>
+
+          <div class="month-hero-nav">
+            <el-button :icon="ArrowLeft" class="month-step-btn" @click="stepGridMonth(-1)">
+              {{ t('scheduling.prevMonthBtn') }}
+            </el-button>
+            <div class="month-hero-picker">
+              <span class="month-hero-text">{{ gridMonthLabel }}</span>
+              <el-date-picker
+                v-model="gridMonth"
+                type="month"
+                value-format="YYYY-MM"
+                :clearable="false"
+                class="month-picker-overlay"
+              />
+            </div>
+            <el-button class="month-step-btn" @click="stepGridMonth(1)">
+              {{ t('scheduling.nextMonthBtn') }}<el-icon class="el-icon--right"><ArrowRight /></el-icon>
+            </el-button>
+          </div>
+
+          <el-tag
+            v-if="gridPeriod?.status === 'published'"
+            type="success"
+            effect="dark"
+            size="large"
+            round
+          >
+            {{ t('scheduling.status.published') }} v{{ gridPeriod.version }}
+          </el-tag>
+          <el-tag v-else type="warning" effect="light" size="large" round>
+            {{ gridPeriod ? t(`scheduling.status.${gridPeriod.status}`) : t('scheduling.statusNotCreated') }}
+          </el-tag>
+        </div>
+
+        <div class="mgr-deck-actions">
+          <span v-if="dirtyCount > 0" class="dirty-pill">{{ t('scheduling.unsavedChanges', { count: dirtyCount }) }}</span>
+          <el-button type="primary" size="large" :loading="gridSaving" :disabled="dirtyCount === 0" @click="saveDraft">
+            {{ t('scheduling.saveDraft') }}
+          </el-button>
+          <el-button type="success" size="large" @click="handlePublishMonth">
+            {{ t('scheduling.publishMonth') }}
+          </el-button>
+        </div>
       </div>
 
       <el-tabs v-model="activeTab">
         <el-tab-pane :label="t('scheduling.shiftsTab')" name="grid">
-          <div class="brush-bar no-print" role="radiogroup" :aria-label="t('scheduling.brushLabel')">
-            <span class="brush-bar-label">{{ t('scheduling.brushLabel') }}</span>
-            <button
-              type="button" class="brush brush-inline" :class="{ active: brush === 'edit' }" role="radio"
-              :aria-checked="brush === 'edit'" @click="brush = 'edit'"
-            >
-              <el-icon><Edit /></el-icon>{{ t('scheduling.brushEdit') }}
-            </button>
-            <button
-              type="button" class="brush cell-off" :class="{ active: brush === 'off' }" role="radio"
-              :aria-checked="brush === 'off'" @click="brush = 'off'"
-            >
-              {{ t('scheduling.cellOff') }}
-            </button>
-            <button
-              v-for="tpl in activeTemplates" :key="tpl.id" type="button" class="brush"
-              :class="[`cell-color-${tpl.color}`, { active: brush === tpl.id }]" role="radio"
-              :aria-checked="brush === tpl.id" @click="brush = tpl.id"
-            >
-              <span class="brush-name">{{ templateLabel(tpl) }}</span>
-              <span v-if="tpl.name" class="brush-times">{{ timeRangeLabel(tpl.startTime, tpl.endTime, tpl.crossesMidnight) }}</span>
-            </button>
-            <el-button v-if="!activeTemplates.length" size="small" text type="primary" @click="activeTab = 'templates'">
-              {{ t('scheduling.noTemplatesYet') }}
-            </el-button>
+          <!-- Big, Unmistakable View Mode Bar (Week / Half-Month / Full Month) -->
+          <div class="view-mode-deck no-print">
+            <div class="view-mode-pills" role="tablist" :aria-label="t('scheduling.viewRangeLabel')">
+              <button
+                v-for="opt in ([
+                  { key: 'week', label: t('scheduling.rangeWeek') },
+                  { key: 'firstHalf', label: t('scheduling.rangeFirstHalf') },
+                  { key: 'secondHalf', label: t('scheduling.rangeSecondHalf') },
+                  { key: 'month', label: t('scheduling.rangeMonth') },
+                ] as const)"
+                :key="opt.key"
+                type="button"
+                class="view-pill"
+                :class="{ active: viewRange === opt.key }"
+                @click="viewRange = opt.key"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <div v-if="viewRange === 'week'" class="week-nav-card">
+              <el-button :icon="ArrowLeft" :disabled="weekIndex <= 0" @click="weekIndex -= 1">
+                {{ t('scheduling.prevWeekBtn') }}
+              </el-button>
+              <span class="week-span-badge">
+                {{ t('scheduling.weekNumberLabel', { n: weekIndex + 1, total: monthWeeks.length }) }}
+                <strong>{{ currentWeekSpanLabel }}</strong>
+              </span>
+              <el-button :disabled="weekIndex >= monthWeeks.length - 1" @click="weekIndex += 1">
+                {{ t('scheduling.nextWeekBtn') }}<el-icon class="el-icon--right"><ArrowRight /></el-icon>
+              </el-button>
+              <el-button type="primary" plain :disabled="weekIndex <= 0" @click="copyPreviousWeek">
+                {{ t('scheduling.copyPreviousWeek') }}
+              </el-button>
+            </div>
           </div>
+
+          <!-- Step-by-Step Large Stamp Palette (Zero Jargon for Older Managers) -->
+          <div class="stamp-deck no-print">
+            <div class="brush-bar" role="radiogroup" :aria-label="t('scheduling.brushLabel')">
+              <span class="brush-bar-label">{{ t('scheduling.stepSelectShift') }}</span>
+              <button
+                type="button" class="brush brush-lg brush-inline" :class="{ active: brush === 'edit' }" role="radio"
+                :aria-checked="brush === 'edit'" @click="brush = 'edit'"
+              >
+                <el-icon><Edit /></el-icon>{{ t('scheduling.brushEdit') }}
+              </button>
+              <button
+                type="button" class="brush brush-lg cell-off" :class="{ active: brush === 'off' }" role="radio"
+                :aria-checked="brush === 'off'" @click="brush = 'off'"
+              >
+                ✕ {{ t('scheduling.cellOff') }}
+              </button>
+              <button
+                v-for="tpl in activeTemplates" :key="tpl.id" type="button" class="brush brush-lg"
+                :class="[`cell-color-${tpl.color}`, { active: brush === tpl.id }]" role="radio"
+                :aria-checked="brush === tpl.id" @click="brush = tpl.id"
+              >
+                <span class="brush-name">{{ templateLabel(tpl) }}</span>
+                <span v-if="tpl.name" class="brush-times">{{ timeRangeLabel(tpl.startTime, tpl.endTime, tpl.crossesMidnight) }}</span>
+              </button>
+              <el-button v-if="!activeTemplates.length" text type="primary" @click="activeTab = 'templates'">
+                {{ t('scheduling.noTemplatesYet') }}
+              </el-button>
+            </div>
+            <div class="active-guide-strip">
+              <span class="guide-dot" />
+              <span>{{ activeBrushGuide }}</span>
+            </div>
+          </div>
+
+          <!-- Area Filter (with live counts) + Quick Utilities -->
           <div class="grid-toolbar no-print">
-            <el-button size="small" @click="copyPreviousMonth">{{ t('scheduling.copyPreviousMonth') }}</el-button>
-            <el-button size="small" @click="openBatchApply">{{ t('scheduling.batchApplyTitle') }}</el-button>
-            <span class="cell-click-hint">{{ t('scheduling.cellClickHint') }}</span>
-            <span v-if="dirtyCount > 0" class="dirty-indicator">{{ t('scheduling.unsavedChanges', { count: dirtyCount }) }}</span>
+            <div class="area-filter-pills">
+              <button
+                type="button"
+                class="area-pill"
+                :class="{ active: areaFilter === 'all' }"
+                @click="areaFilter = 'all'"
+              >
+                {{ t('common.all') }} ({{ areaCounts.all }})
+              </button>
+              <button
+                type="button"
+                class="area-pill"
+                :class="{ active: areaFilter === 'hall' }"
+                @click="areaFilter = 'hall'"
+              >
+                {{ t('staff.workAreaHall') }} ({{ areaCounts.hall }})
+              </button>
+              <button
+                type="button"
+                class="area-pill"
+                :class="{ active: areaFilter === 'kitchen' }"
+                @click="areaFilter = 'kitchen'"
+              >
+                {{ t('staff.workAreaKitchen') }} ({{ areaCounts.kitchen }})
+              </button>
+            </div>
+            <el-input
+              v-model="staffKeyword"
+              clearable
+              :prefix-icon="Search"
+              :placeholder="t('scheduling.searchStaffPlaceholder')"
+              style="width: 185px"
+            />
+            <el-button @click="adoptAvailability">{{ t('scheduling.adoptAvailabilityBtn') }}</el-button>
+            <el-button @click="copyPreviousMonth">{{ t('scheduling.copyPreviousMonth') }}</el-button>
+            <el-button @click="openBatchApply">{{ t('scheduling.batchApplyTitle') }}</el-button>
             <div class="grid-toolbar-spacer" />
+            <el-button :icon="Download" :loading="pdfExporting" @click="handleDownloadSchedulePdf">{{ t('common.downloadPdf') }}</el-button>
             <el-button :icon="Printer" @click="printGrid">{{ t('common.print') }}</el-button>
-            <el-button type="primary" :loading="gridSaving" :disabled="dirtyCount === 0" @click="saveDraft">
-              {{ t('scheduling.saveDraft') }}
-            </el-button>
-            <el-button type="success" @click="handlePublishMonth">{{ t('scheduling.publishMonth') }}</el-button>
-            <el-tooltip v-if="gridPeriod?.status === 'published'" :content="t('scheduling.generateActualRecordsHint')" placement="top">
+            <el-tooltip v-if="auth.hasFeature('attendance') && gridPeriod?.status === 'published'" :content="t('scheduling.generateActualRecordsHint')" placement="top">
               <el-button text @click="handleGenerateActualRecords(gridPeriod)">
                 {{ t('scheduling.generateActualRecords') }}
               </el-button>
             </el-tooltip>
           </div>
 
-          <el-alert v-if="!gridPeriod" type="info" :closable="false" show-icon class="notice-alert no-print">
-            {{ t('scheduling.monthNotCreatedYet') }}
-          </el-alert>
-          <el-alert v-else-if="gridPeriod.status === 'published'" type="success" :closable="false" show-icon class="notice-alert no-print">
-            {{ t('scheduling.status.published') }}（v{{ gridPeriod.version }}）
-          </el-alert>
-
+          <!-- Large-Font Standard Matrix: Prominent Month/Day/Weekday + Dedicated Daily Attendance Row -->
           <div id="print-area" ref="printRoot">
             <div class="print-only print-header">
-              <h3>{{ branchLabel(activeBranchId) }} — {{ gridMonth }} {{ t('scheduling.shiftsTab') }}</h3>
+              <h3>{{ branchLabel(activeBranchId) }} — {{ gridMonthLabel }} {{ t('scheduling.shiftsTab') }}</h3>
             </div>
 
-            <section
-              v-for="area in [{ key: 'hall', staff: hallStaff }, { key: 'kitchen', staff: kitchenStaff }]"
-              :key="area.key" class="area-section"
-            >
-              <h4>{{ t(`staff.workArea${area.key === 'kitchen' ? 'Kitchen' : 'Hall'}`) }}</h4>
-              <div v-loading="gridLoading" class="grid-scroll area-grid-scroll">
-                <table class="schedule-grid transposed-grid">
-                  <thead>
-                    <tr>
-                      <th class="col-date">{{ t('scheduling.workDate') }}</th>
-                      <th class="col-weekday">{{ t('scheduling.weekday') }}</th>
-                      <th v-for="emp in area.staff" :key="emp.id" class="col-person">{{ emp.name }}</th>
-                      <th class="col-count">{{ t('scheduling.headcount') }}</th>
-                      <th class="col-count">{{ t('scheduling.dayHours') }}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="d in gridDays" :key="d.date">
-                      <td class="col-date">{{ gridMonth.slice(5) }}/{{ d.day }}</td>
-                      <td class="col-weekday">{{ weekdayShortNames[d.weekdayIdx] }}</td>
-                      <td
-                        v-for="emp in area.staff" :key="emp.id" class="col-person cell"
-                        :class="[cellClass(getCell(emp.id, d.date)), {
-                          'cell-conflict': hasAvailabilityConflict(emp.id, d.date),
-                          'cell-dirty': getCell(emp.id, d.date).dirty,
-                        }]"
-                        :title="cellTooltip(emp.id, d.date)"
-                        tabindex="0" role="button"
-                        @click="handleCellClick(emp.id, d.date)"
-                        @keydown.enter.prevent="handleCellClick(emp.id, d.date)"
+            <div v-loading="gridLoading" class="grid-scroll matrix-scroll">
+              <table class="schedule-grid standard-matrix">
+                <thead>
+                  <!-- Header Row 1: Big Unambiguous Month/Date + Color-Coded Weekday Pill -->
+                  <tr>
+                    <th class="sticky-emp-col col-head-emp">
+                      <div>{{ t('staff.name') }}</div>
+                      <small>{{ gridMonthLabel }}</small>
+                    </th>
+                    <th
+                      v-for="d in visibleDays"
+                      :key="d.date"
+                      class="col-day-head"
+                      :class="{
+                        'is-sat': d.weekdayIdx === 6,
+                        'is-sun': d.weekdayIdx === 0,
+                        'is-today': d.date === todayDateStr,
+                      }"
+                      :title="t('scheduling.clickDayForTimeline')"
+                      @click="timelineDate = d.date"
+                    >
+                      <div class="dh-date-row">
+                        <span class="dh-md">{{ gridMonthNumber }}/{{ d.day }}</span>
+                        <span v-if="d.date === todayDateStr" class="today-dot" />
+                      </div>
+                      <div
+                        class="dh-weekday-pill"
+                        :class="{ 'wk-sat': d.weekdayIdx === 6, 'wk-sun': d.weekdayIdx === 0 }"
                       >
+                        {{ weekdayShortNames[d.weekdayIdx] }}
+                      </div>
+                    </th>
+                    <th class="col-hours-head">
+                      <div>{{ t('scheduling.monthSummaryCol') }}</div>
+                      <small>{{ t('scheduling.daysAndHoursCol') }}</small>
+                    </th>
+                  </tr>
+                  <!-- Header Row 2 (Sticky): Dedicated High-Visibility Daily Attendance Headcount Row -->
+                  <tr class="cov-summary-row">
+                    <th class="sticky-emp-col cov-summary-label">
+                      <div class="cov-title">{{ t('scheduling.dailyHeadcountRow') }}</div>
+                      <small>{{ t('scheduling.clickDayForTimelineShort') }}</small>
+                    </th>
+                    <th
+                      v-for="d in visibleDays"
+                      :key="`cov-${d.date}`"
+                      class="cov-summary-cell"
+                      :class="{
+                        'cov-zero': dayCoverageSummary(d.date).total === 0,
+                        'cov-low': dayCoverageSummary(d.date).total === 1,
+                        'cov-ok': dayCoverageSummary(d.date).total >= 2,
+                      }"
+                      :title="t('scheduling.clickDayForTimeline')"
+                      @click="timelineDate = d.date"
+                    >
+                      <div class="cov-total-pill">
+                        {{ dayCoverageSummary(d.date).total }}<small>{{ t('scheduling.personUnit') }}</small>
+                      </div>
+                      <div class="cov-ld-line">
+                        <span>{{ t('scheduling.lunchShort') }}{{ dayCoverageSummary(d.date).lunch }}</span>
+                        <span class="cov-sep">/</span>
+                        <span>{{ t('scheduling.dinnerShort') }}{{ dayCoverageSummary(d.date).dinner }}</span>
+                      </div>
+                    </th>
+                    <th class="cov-summary-avg">
+                      <div>{{ averageDailyHeadcount }}<small>{{ t('scheduling.personUnit') }}</small></div>
+                      <small>{{ t('scheduling.dailyAvgShort') }}</small>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="emp in filteredStaff" :key="emp.id">
+                    <td class="sticky-emp-col emp-info-cell">
+                      <div class="emp-name-line">
+                        <strong>{{ emp.name }}</strong>
+                        <span class="area-dot" :class="emp.workArea">
+                          {{ t(`staff.workArea${emp.workArea === 'kitchen' ? 'Kitchen' : 'Hall'}`).slice(0, 2) }}
+                        </span>
+                      </div>
+                      <div class="emp-sub-line">
+                        <span>{{ employeeVisibleDays(emp.id) }}{{ t('myShifts.daysUnit') }} · {{ formatHours(employeeVisibleMinutes(emp.id)) }}</span>
+                        <span v-if="exceedsWeeklyLimit(emp)" class="limit-warn">
+                          {{ t('scheduling.weeklyLimitExceeded', { max: employeeMaxWeekHours(emp.id), limit: emp.weeklyHoursLimit }) }}
+                        </span>
+                      </div>
+                    </td>
+                    <td
+                      v-for="d in visibleDays"
+                      :key="d.date"
+                      class="col-day-cell cell"
+                      :class="[cellClass(getCell(emp.id, d.date)), {
+                        'cell-conflict': hasAvailabilityConflict(emp.id, d.date),
+                        'cell-dirty': getCell(emp.id, d.date).dirty,
+                        'cell-weekend': d.weekdayIdx === 0 || d.weekdayIdx === 6,
+                      }]"
+                      :title="cellTooltip(emp.id, d.date)"
+                      tabindex="0"
+                      role="button"
+                      @mousedown.prevent="handleCellMouseDown(emp.id, d.date)"
+                      @mouseenter="handleCellMouseEnter(emp.id, d.date)"
+                      @keydown.enter.prevent="handleCellClick(emp.id, d.date)"
+                    >
+                      <template v-if="getCell(emp.id, d.date).shift">
                         <span class="cell-label">{{ cellLabel(getCell(emp.id, d.date)) }}</span>
                         <span v-if="cellSubLabel(getCell(emp.id, d.date))" class="cell-sub">{{ cellSubLabel(getCell(emp.id, d.date)) }}</span>
-                      </td>
-                      <td class="col-count count-cell total">{{ areaDayTotals(d.date, area.staff).count }}</td>
-                      <td class="col-count count-cell">{{ formatHours(areaDayTotals(d.date, area.staff).minutes) }}</td>
-                    </tr>
-                  </tbody>
-                  <tfoot>
-                    <tr>
-                      <th class="col-date" colspan="2">{{ t('scheduling.monthHours') }}</th>
-                      <td v-for="emp in area.staff" :key="emp.id" class="col-person count-cell total">
-                        {{ formatHours(employeeMonthMinutes(emp.id)) }}
-                      </td>
-                      <td class="col-count count-cell" />
-                      <td class="col-count count-cell total">{{ formatHours(areaMonthMinutes(area.staff)) }}</td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-            </section>
+                      </template>
+                      <template v-else>
+                        <span
+                          v-if="availabilityFor(emp.id, d.date)"
+                          class="avail-hint"
+                          :class="availabilityFor(emp.id, d.date)?.availability"
+                        >
+                          {{ availabilityFor(emp.id, d.date)?.availability === 'day_off' ? t('scheduling.availOffShort') : t('scheduling.availOkShort') }}
+                        </span>
+                        <span v-else class="cell-label cell-off-text">{{ t('scheduling.cellOff') }}</span>
+                      </template>
+                    </td>
+                    <td class="col-hours-cell count-cell total">
+                      <div class="month-tot-hours">{{ formatHours(employeeMonthMinutes(emp.id)) }}</div>
+                      <div class="month-tot-days">{{ employeeMonthDays(emp.id) }}{{ t('myShifts.daysUnit') }}</div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
-        </el-tab-pane>
-
-        <el-tab-pane :label="t('scheduling.actualWorkTab')" name="actual">
-          <el-alert type="info" :closable="false" show-icon class="notice-alert">
-            {{ t('scheduling.noteNoTimeClock') }} {{ t('scheduling.autoConfirmedHint') }}
-          </el-alert>
-          <div class="tab-header">
-            <el-switch v-model="showOnlyExceptions" />
-            <span class="exception-toggle-label">{{ t('scheduling.showOnlyExceptions', { count: exceptionCount }) }}</span>
-            <div class="grid-toolbar-spacer" />
-            <el-button :disabled="!selectedActualIds.length" @click="handleBulkConfirm">
-              {{ t('scheduling.bulkConfirm') }}
-            </el-button>
-            <el-button :icon="Download" @click="handleDownloadActual">{{ t('common.downloadExcel') }}</el-button>
-          </div>
-          <el-table :data="visibleActualRecords" v-loading="actualLoading" :empty-text="t('scheduling.noExceptions')" @selection-change="handleActualSelectionChange">
-            <el-table-column type="selection" width="45" />
-            <el-table-column :label="t('scheduling.workDate')" prop="workDate" width="110" />
-            <el-table-column :label="t('scheduling.employee')" width="110">
-              <template #default="{ row }">{{ employeeName(row.employeeId) }}</template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.plannedTime')" width="110">
-              <template #default="{ row }">
-                <span class="planned-time">{{ plannedLabel(row) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.actualStart')" width="100">
-              <template #default="{ row }">
-                <span :class="{ 'actual-deviates': actualDiffersFromPlanned(row) }">{{ row.actualStart ?? '—' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.actualEnd')" width="100">
-              <template #default="{ row }">
-                <span :class="{ 'actual-deviates': actualDiffersFromPlanned(row) }">{{ row.actualEnd ?? '—' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.actualBreakMinutes')" width="100">
-              <template #default="{ row }">{{ row.actualBreakMinutes }}</template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.plannedHours')" width="90" align="right">
-              <template #default="{ row }">{{ row.plannedMinutes === null ? '—' : formatHours(row.plannedMinutes) }}</template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.workedHours')" width="90" align="right">
-              <template #default="{ row }">
-                <span :class="{ 'actual-deviates': row.plannedMinutes !== null && row.workedMinutes !== row.plannedMinutes }">
-                  {{ formatHours(row.workedMinutes) }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.absent')" width="70">
-              <template #default="{ row }">{{ row.absent ? '✓' : '' }}</template>
-            </el-table-column>
-            <el-table-column :label="t('scheduling.statutoryHoliday')" width="90">
-              <template #default="{ row }">{{ row.statutoryHoliday ? '✓' : '' }}</template>
-            </el-table-column>
-            <el-table-column :label="t('common.status')" width="120">
-              <template #default="{ row }">
-                <el-tag size="small" :type="row.status === 'admin_locked' ? 'success' : 'info'" round>
-                  {{ t(`scheduling.actualStatus.${row.status}`) }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('common.actions')" width="190">
-              <template #default="{ row }">
-                <el-button
-                  circle text :icon="Edit" size="small" :disabled="row.status === 'admin_locked' && !isAdmin"
-                  @click="openEditActual(row)"
-                />
-                <el-button
-                  circle text :icon="Delete" size="small" :disabled="row.status === 'admin_locked' && !isAdmin"
-                  :title="row.plannedStart !== null ? t('scheduling.markAbsent') : t('common.delete')"
-                  @click="handleDeleteActual(row)"
-                />
-                <el-button v-if="isAdmin && row.status !== 'admin_locked'" size="small" @click="handleLockActual(row)">
-                  {{ t('scheduling.lock') }}
-                </el-button>
-                <el-button v-if="isAdmin && row.status === 'admin_locked'" size="small" @click="handleUnlockActual(row)">
-                  {{ t('scheduling.unlock') }}
-                </el-button>
-              </template>
-            </el-table-column>
-          </el-table>
         </el-tab-pane>
 
         <el-tab-pane :label="t('scheduling.templatesTab')" name="templates">
@@ -1190,7 +1655,7 @@ watch(activeBranchId, async (_next, previous) => {
             </el-table-column>
           </el-table>
 
-          <section class="rules-section">
+          <section v-if="auth.hasFeature('attendance')" class="rules-section">
             <h4>{{ t('scheduling.attendanceRules') }}</h4>
             <p class="rules-hint">{{ isAdmin ? t('scheduling.attendanceRulesHint') : t('scheduling.attendanceRulesAdminOnly') }}</p>
             <el-form label-position="top" class="rules-form" :disabled="!isAdmin">
@@ -1342,45 +1807,54 @@ watch(activeBranchId, async (_next, previous) => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="actualEditDialogVisible" :close-on-click-modal="false" :title="t('scheduling.actualWorkTab')" width="440px">
-      <p v-if="actualEditingPlanned" class="planned-reference">
-        {{ t('scheduling.plannedTime') }}：{{ plannedLabel(actualEditingPlanned) }}
-        <span v-if="actualEditingPlanned.plannedBreakMinutes !== null">
-          （{{ t('scheduling.actualBreakMinutes') }} {{ actualEditingPlanned.plannedBreakMinutes }}）
-        </span>
-      </p>
-      <el-form label-position="top">
-        <el-form-item :label="t('scheduling.absent')">
-          <el-switch v-model="actualEditForm.absent" />
-        </el-form-item>
-        <template v-if="!actualEditForm.absent">
-          <div class="form-grid-2">
-            <el-form-item :label="t('scheduling.actualStart')">
-              <el-time-picker v-model="actualEditForm.actualStart" value-format="HH:mm" format="HH:mm" style="width: 100%" />
-            </el-form-item>
-            <el-form-item :label="t('scheduling.actualEnd')">
-              <el-time-picker v-model="actualEditForm.actualEnd" value-format="HH:mm" format="HH:mm" style="width: 100%" />
-            </el-form-item>
+    <!-- Single-Day 24h Gantt Timeline Drawer (peak-hour coverage at a glance) -->
+    <el-drawer
+      :model-value="!!timelineDate"
+      :title="timelineDate ? `${timelineDate} ${t('scheduling.timelineTitle')}` : ''"
+      size="min(760px, 96vw)"
+      @update:model-value="(v: boolean) => { if (!v) timelineDate = null }"
+    >
+      <div v-if="timelineDate" class="timeline-wrap">
+        <div class="tl-hours-head">
+          <div class="tl-emp-col"><el-icon><Clock /></el-icon> {{ t('staff.name') }}</div>
+          <div class="tl-track-head">
+            <span v-for="h in TIMELINE_HOURS" :key="h" class="tl-h-cell">{{ h >= 24 ? h - 24 : h }}</span>
           </div>
-          <el-form-item :label="t('scheduling.crossesMidnight')">
-            <el-checkbox v-model="actualEditForm.crossesMidnight" />
-          </el-form-item>
-          <el-form-item :label="t('scheduling.actualBreakMinutes')">
-            <NumberInput v-model="actualEditForm.actualBreakMinutes" />
-          </el-form-item>
-        </template>
-        <el-form-item :label="t('scheduling.statutoryHoliday')">
-          <el-switch v-model="actualEditForm.statutoryHoliday" />
-        </el-form-item>
-        <el-form-item :label="t('scheduling.adjustmentReason')">
-          <el-input v-model="actualEditForm.adjustmentReason" type="textarea" :rows="2" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="actualEditDialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="handleSaveActual">{{ t('common.confirm') }}</el-button>
-      </template>
-    </el-dialog>
+        </div>
+        <div v-if="timelineRows.length" class="tl-rows">
+          <div v-for="row in timelineRows" :key="row.emp.id" class="tl-row">
+            <div class="tl-emp-col">
+              <strong>{{ row.emp.name }}</strong>
+              <small>{{ row.shift.start }}–{{ row.shift.end }}</small>
+            </div>
+            <div class="tl-track">
+              <div
+                class="tl-bar"
+                :class="cellClass({ shift: row.shift, shiftId: null, dirty: false })"
+                :style="timelineBarStyle(row.shift)"
+              >
+                {{ row.shift.start }}–{{ row.shift.end }}
+              </div>
+            </div>
+          </div>
+        </div>
+        <el-empty v-else :image-size="56" :description="t('scheduling.noShiftsOnDay')" />
+
+        <div class="tl-footer">
+          <div class="tl-emp-col"><strong>{{ t('scheduling.hourlyHeadcount') }}</strong></div>
+          <div class="tl-track-head">
+            <span
+              v-for="h in TIMELINE_HOURS"
+              :key="h"
+              class="tl-count-cell"
+              :class="{ busy: timelineHourlyCount(h) >= 4, low: timelineHourlyCount(h) === 1 }"
+            >
+              {{ timelineHourlyCount(h) }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -1812,6 +2286,692 @@ html[data-theme='dark'] .color-choice[class*='cell-color-'] {
 .print-header h3 {
   margin: 0;
   font-size: 15px;
+}
+
+/* ---- Senior-Friendly Manager Command Deck & High-Visibility Matrix ---- */
+.mgr-top-deck {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mgr-deck-left,
+.mgr-deck-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.branch-select {
+  width: 175px;
+}
+
+.branch-badge-lg {
+  height: 40px;
+  font-size: 14.5px;
+  padding: 0 16px;
+}
+
+.month-hero-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--surface-alt);
+  border: 1.5px solid var(--border);
+  border-radius: 12px;
+  padding: 3px;
+}
+
+.month-step-btn {
+  border: none !important;
+  background: transparent !important;
+  font-weight: 700;
+  font-size: 13.5px;
+  height: 34px;
+  padding: 0 10px !important;
+}
+
+.month-hero-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 126px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  cursor: pointer;
+}
+
+.month-hero-text {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--text-primary);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.month-picker-overlay {
+  position: absolute !important;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.dirty-pill {
+  font-size: 13px;
+  font-weight: 700;
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.12);
+  border: 1px solid rgba(220, 38, 38, 0.3);
+  border-radius: 999px;
+  padding: 5px 12px;
+}
+
+.view-mode-deck {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.view-mode-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  background: var(--surface-alt);
+  padding: 4px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+}
+
+.view-pill {
+  height: 38px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.view-pill:hover {
+  color: var(--text-primary);
+  background: var(--surface);
+}
+
+.view-pill.active {
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16);
+}
+
+.week-nav-card {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  background: rgba(13, 148, 136, 0.07);
+  border: 1.5px solid rgba(13, 148, 136, 0.35);
+  border-radius: 12px;
+}
+
+.week-span-badge {
+  font-size: 14px;
+  color: var(--text-secondary);
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.week-span-badge strong {
+  color: var(--text-primary);
+  font-weight: 800;
+  margin-left: 6px;
+}
+
+.stamp-deck {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+
+.brush-lg {
+  min-height: 44px;
+  padding: 6px 14px;
+  font-size: 13.5px;
+  border-radius: 10px;
+}
+
+.active-guide-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.guide-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.area-filter-pills {
+  display: inline-flex;
+  gap: 4px;
+  background: var(--surface-alt);
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+}
+
+.area-pill {
+  height: 32px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.area-pill.active {
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+.matrix-scroll {
+  max-height: calc(100vh - 280px);
+  overflow: auto;
+  border-radius: 10px;
+}
+
+.standard-matrix {
+  min-width: 100%;
+  font-size: 13.5px;
+}
+
+.sticky-emp-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--surface);
+  min-width: 178px;
+  max-width: 210px;
+  text-align: left !important;
+  padding: 8px 12px !important;
+}
+
+.standard-matrix thead .sticky-emp-col {
+  z-index: 5;
+  background: var(--surface-alt);
+}
+
+.col-head-emp div {
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.col-head-emp small {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.col-day-head {
+  min-width: 86px;
+  padding: 8px 6px !important;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.col-day-head:hover {
+  background: var(--accent-soft) !important;
+}
+
+.col-day-head.is-today {
+  box-shadow: inset 0 3px 0 #0d9488;
+}
+
+.dh-date-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.dh-md {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.col-day-head.is-sat .dh-md {
+  color: #1d4ed8;
+}
+
+.col-day-head.is-sun .dh-md {
+  color: #dc2626;
+}
+
+.today-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #0d9488;
+}
+
+.dh-weekday-pill {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 1px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 800;
+  background: var(--surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.dh-weekday-pill.wk-sat {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border-color: #93c5fd;
+}
+
+.dh-weekday-pill.wk-sun {
+  background: #fee2e2;
+  color: #dc2626;
+  border-color: #fca5a5;
+}
+
+/* Dedicated Sticky Daily Attendance Headcount Row */
+.cov-summary-row th {
+  position: sticky;
+  top: 58px;
+  z-index: 3;
+  background: #f0fdfa !important;
+  border-bottom: 2px solid #0d9488 !important;
+  padding: 7px 6px !important;
+}
+
+html[data-theme='dark'] .cov-summary-row th {
+  background: #0f2928 !important;
+}
+
+.cov-summary-label {
+  z-index: 5 !important;
+}
+
+.cov-title {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #0f766e;
+}
+
+html[data-theme='dark'] .cov-title {
+  color: #5eead4;
+}
+
+.cov-summary-label small {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+}
+
+.cov-summary-cell {
+  cursor: pointer;
+  transition: filter 0.15s;
+}
+
+.cov-summary-cell:hover {
+  filter: brightness(0.95);
+}
+
+.cov-total-pill {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 1px;
+  min-width: 44px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  background: #ccfbf1;
+  color: #0f766e;
+}
+
+.cov-total-pill small {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cov-summary-cell.cov-zero .cov-total-pill {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.cov-summary-cell.cov-low .cov-total-pill {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.cov-ld-line {
+  margin-top: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.cov-sep {
+  margin: 0 2px;
+  opacity: 0.5;
+}
+
+.cov-summary-avg {
+  font-size: 14px;
+  font-weight: 800;
+  color: #0f766e;
+}
+
+.cov-summary-avg small {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.col-day-cell {
+  height: 52px;
+  padding: 5px 4px !important;
+  font-size: 13px;
+}
+
+.col-day-cell .cell-label {
+  font-weight: 800;
+  font-size: 13px;
+}
+
+.col-day-cell .cell-sub {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cell-off-text {
+  opacity: 0.45;
+  font-weight: 500 !important;
+}
+
+.col-hours-head,
+.col-hours-cell {
+  min-width: 78px;
+}
+
+.month-tot-hours {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.month-tot-days {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.emp-info-cell {
+  white-space: normal;
+}
+
+.emp-name-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.area-dot {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.area-dot.hall {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.area-dot.kitchen {
+  background: rgba(234, 88, 12, 0.14);
+  color: #c2410c;
+}
+
+.emp-sub-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-top: 3px;
+}
+
+.limit-warn {
+  background: rgba(220, 38, 38, 0.12);
+  color: #dc2626;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.avail-hint {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.avail-hint.day_off {
+  background: rgba(220, 38, 38, 0.1);
+  color: #b91c1c;
+}
+
+.avail-hint.available {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+/* Single-Day 24h Gantt Timeline Drawer */
+.timeline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tl-hours-head,
+.tl-row,
+.tl-footer {
+  display: grid;
+  grid-template-columns: 126px 1fr;
+  align-items: center;
+  gap: 10px;
+}
+
+.tl-hours-head {
+  padding-bottom: 6px;
+  border-bottom: 1.5px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.tl-emp-col {
+  display: flex;
+  flex-direction: column;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tl-emp-col small {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.tl-track-head {
+  display: grid;
+  grid-template-columns: repeat(18, 1fr);
+  text-align: center;
+}
+
+.tl-h-cell {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  border-left: 1px dashed var(--border);
+}
+
+.tl-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tl-track {
+  position: relative;
+  height: 30px;
+  background: var(--surface-alt);
+  border-radius: 6px;
+  background-image: repeating-linear-gradient(
+    to right,
+    transparent,
+    transparent calc(100% / 18 - 1px),
+    var(--border) calc(100% / 18 - 1px),
+    var(--border) calc(100% / 18)
+  );
+}
+
+.tl-bar {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
+  padding: 0 4px;
+}
+
+.tl-footer {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1.5px solid var(--border);
+}
+
+.tl-count-cell {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 0;
+  border-radius: 4px;
+  color: var(--text-secondary);
+}
+
+.tl-count-cell.busy {
+  background: rgba(22, 163, 74, 0.14);
+  color: #15803d;
+}
+
+.tl-count-cell.low {
+  background: rgba(234, 88, 12, 0.14);
+  color: #c2410c;
+}
+
+@media (max-width: 640px) {
+  .scheduling-view,
+  .mgr-top-deck,
+  .mgr-deck-left,
+  .mgr-deck-actions,
+  .view-mode-deck,
+  .stamp-deck {
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .mgr-deck-left,
+  .mgr-deck-actions,
+  .branch-select,
+  .month-hero-nav,
+  .view-mode-pills,
+  .week-nav-card {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .month-hero-nav {
+    justify-content: space-between;
+  }
+
+  .month-hero-picker {
+    min-width: 0;
+    flex: 1 1 auto;
+    padding: 0 8px;
+  }
+
+  .month-hero-text {
+    font-size: 15px;
+  }
+
+  .view-pill {
+    flex: 1 1 auto;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  .week-span-badge {
+    white-space: normal;
+  }
 }
 
 @media print {

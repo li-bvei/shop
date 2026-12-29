@@ -14,15 +14,15 @@
  * what the wage engine pays on (see wages/calculation.py), so it stays a
  * decision a person makes.
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Download, Lock, Select, Unlock } from '@element-plus/icons-vue'
+import { Download, Edit, Lock, Select, Unlock } from '@element-plus/icons-vue'
 
 import {
   approveAttendanceCorrection, bulkConfirmActualWorkRecords, fetchActualWorkRecords,
   fetchAttendanceChangeLog, fetchAttendanceCorrections, lockActualWorkRecord,
-  rejectAttendanceCorrection, unlockActualWorkRecord,
+  rejectAttendanceCorrection, unlockActualWorkRecord, updateActualWorkRecord,
   type ActualWorkRecord, type AttendanceChangeLogEntry, type AttendanceCorrection,
 } from '@/api/scheduling'
 import { fetchAllStaff, fetchStaffByBranch, type StaffMember } from '@/api/staff'
@@ -34,7 +34,7 @@ import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useIsMobile } from '@/composables/useIsMobile'
 import { branchDisplayName, currentMonthJst, formatMonthKanji } from '@/utils/format'
 import { downloadTableExcel } from '@/utils/excelExport'
-import { formatHours } from '@/utils/shiftTime'
+import { endsNextDay, formatHours } from '@/utils/shiftTime'
 
 const { t, locale } = useI18n()
 const auth = useAuthStore()
@@ -46,8 +46,129 @@ const isAdmin = computed(() => auth.role === 'admin')
 const selectedBranchId = ref(auth.branchId ?? '')
 const month = ref(currentMonthJst())
 const employeeFilter = ref('')
-/** Defaults to "only what needs attention" — see the component comment. */
-const exceptionOnly = ref(true)
+const viewMode = ref<'summary' | 'list'>('summary')
+const exceptionOnly = ref(false)
+
+interface EmployeeAttendanceSummary {
+  employeeId: string
+  employeeName: string
+  daysWorked: number
+  workedMinutes: number
+  plannedMinutes: number
+  exceptionCount: number
+  pendingIds: string[]
+  records: ActualWorkRecord[]
+}
+
+const employeeSummaries = computed<EmployeeAttendanceSummary[]>(() => {
+  const byEmp = new Map<string, ActualWorkRecord[]>()
+  for (const r of records.value) {
+    const arr = byEmp.get(r.employeeId) ?? []
+    arr.push(r)
+    byEmp.set(r.employeeId, arr)
+  }
+  const rows: EmployeeAttendanceSummary[] = []
+  for (const [employeeId, empRecords] of byEmp.entries()) {
+    empRecords.sort((a, b) => a.workDate.localeCompare(b.workDate))
+    let daysWorked = 0
+    let workedMinutes = 0
+    let plannedMinutes = 0
+    let exceptionCount = 0
+    const pendingIds: string[] = []
+    for (const r of empRecords) {
+      if (!r.absent && r.workedMinutes > 0) daysWorked += 1
+      workedMinutes += r.workedMinutes
+      if (r.plannedMinutes !== null) plannedMinutes += r.plannedMinutes
+      if (r.absent || r.lateMinutes > 0 || r.earlyLeaveMinutes > 0 || (!r.absent && !r.actualEnd)) {
+        exceptionCount += 1
+      }
+      if (r.status === 'pending') pendingIds.push(r.id)
+    }
+    rows.push({
+      employeeId,
+      employeeName: employeeName(employeeId),
+      daysWorked,
+      workedMinutes,
+      plannedMinutes,
+      exceptionCount,
+      pendingIds,
+      records: empRecords,
+    })
+  }
+  return rows.sort((a, b) => b.exceptionCount - a.exceptionCount || a.employeeName.localeCompare(b.employeeName))
+})
+
+async function confirmEmployeeAll(summary: EmployeeAttendanceSummary) {
+  if (!summary.pendingIds.length) return
+  try {
+    await ElMessageBox.confirm(
+      t('attendance.confirmPrompt', { count: summary.pendingIds.length }),
+      `${summary.employeeName} — ${t('attendance.confirmAllEmp')}`,
+      { type: 'warning' },
+    )
+  } catch { return }
+  const confirmed = await bulkConfirmActualWorkRecords(summary.pendingIds)
+  ElMessage.success(t('attendance.confirmedCount', { count: confirmed }))
+  await load()
+}
+
+// --- Inline edit record (migrated from Scheduling actual tab) -------------
+
+const editDialogVisible = ref(false)
+const editSaving = ref(false)
+const editForm = reactive({
+  id: '',
+  employeeId: '',
+  workDate: '',
+  plannedSummary: '',
+  actualStart: '10:00',
+  actualEnd: '18:00',
+  actualBreakMinutes: 60,
+  absent: false,
+  statutoryHoliday: false,
+  adjustmentReason: '',
+})
+
+function openEditDialog(row: ActualWorkRecord) {
+  editForm.id = row.id
+  editForm.employeeId = row.employeeId
+  editForm.workDate = row.workDate
+  editForm.plannedSummary = row.plannedStart
+    ? `${row.plannedStart.slice(0, 5)}–${row.plannedEnd?.slice(0, 5) ?? ''}`
+    : '—'
+  editForm.actualStart = row.actualStart?.slice(0, 5) ?? row.plannedStart?.slice(0, 5) ?? '10:00'
+  editForm.actualEnd = row.actualEnd?.slice(0, 5) ?? row.plannedEnd?.slice(0, 5) ?? '18:00'
+  editForm.actualBreakMinutes = row.actualBreakMinutes
+  editForm.absent = row.absent
+  editForm.statutoryHoliday = row.statutoryHoliday
+  editForm.adjustmentReason = row.adjustmentReason
+  editDialogVisible.value = true
+}
+
+async function saveEditedRecord() {
+  if (!editForm.id || editSaving.value) return
+  editSaving.value = true
+  try {
+    const start = editForm.absent ? null : (editForm.actualStart || null)
+    const end = editForm.absent ? null : (editForm.actualEnd || null)
+    await updateActualWorkRecord(editForm.id, {
+      actualStart: start,
+      actualEnd: end,
+      crossesMidnight: !!(start && end && endsNextDay(start, end)),
+      actualBreakMinutes: editForm.absent ? 0 : (Number(editForm.actualBreakMinutes) || 0),
+      absent: editForm.absent,
+      statutoryHoliday: editForm.statutoryHoliday,
+      adjustmentReason: editForm.adjustmentReason.trim(),
+    })
+    editDialogVisible.value = false
+    ElMessage.success(t('common.savedSuccess'))
+    await load()
+  } catch (err) {
+    ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  } finally {
+    editSaving.value = false
+  }
+}
 
 const records = ref<ActualWorkRecord[]>([])
 const corrections = ref<AttendanceCorrection[]>([])
@@ -292,6 +413,10 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
         <el-checkbox v-model="exceptionOnly" border class="exception-toggle">
           {{ t('attendance.exceptionsOnly') }}
         </el-checkbox>
+        <el-radio-group v-model="viewMode" size="small">
+          <el-radio-button value="summary">{{ t('attendance.viewByEmployee') }}</el-radio-button>
+          <el-radio-button value="list">{{ t('attendance.viewDetailList') }}</el-radio-button>
+        </el-radio-group>
       </div>
       <div class="filter-actions" :class="{ 'is-mobile': isMobile }">
         <el-button :icon="Select" type="primary" plain @click="confirmSelected">
@@ -341,7 +466,109 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
       </div>
       <p class="section-hint">{{ t('attendance.managerHint') }}</p>
 
+      <!-- Mode 1 (Default): Per-Employee Monthly Summary with expandable daily rows -->
       <el-table
+        v-if="viewMode === 'summary'"
+        :data="employeeSummaries"
+        row-key="employeeId"
+        class="desktop-table"
+        :empty-text="t('attendance.noRecords')"
+      >
+        <el-table-column type="expand">
+          <template #default="{ row: summary }">
+            <div class="emp-expand-wrap">
+              <el-table :data="summary.records" size="small" border>
+                <el-table-column :label="t('scheduling.workDate')" prop="workDate" width="110" />
+                <el-table-column :label="t('attendance.planned')" width="145">
+                  <template #default="{ row }">
+                    <span v-if="row.plannedStart">{{ row.plannedStart.slice(0, 5) }}–{{ row.plannedEnd?.slice(0, 5) }}</span>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+                <el-table-column :label="t('attendance.actual')" width="160">
+                  <template #default="{ row }">
+                    <span v-if="row.actualStart">{{ row.actualStart.slice(0, 5) }}–{{ row.actualEnd?.slice(0, 5) ?? '?' }}</span>
+                    <span v-else class="muted">—</span>
+                    <span v-if="row.actualEnd" class="hours">{{ formatHours(row.workedMinutes) }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column :label="t('attendance.deviation')" min-width="140">
+                  <template #default="{ row }">
+                    <span v-if="row.absent" class="deviation absent">{{ t('attendance.absent') }}</span>
+                    <template v-else>
+                      <span v-if="row.lateMinutes" class="deviation late">{{ t('attendance.lateBy', { minutes: row.lateMinutes }) }}</span>
+                      <span v-if="row.earlyLeaveMinutes" class="deviation early">{{ t('attendance.earlyBy', { minutes: row.earlyLeaveMinutes }) }}</span>
+                      <span v-if="!row.actualEnd" class="deviation late">{{ t('attendance.missingClockOut') }}</span>
+                      <span v-if="!row.lateMinutes && !row.earlyLeaveMinutes && row.actualEnd" class="muted">—</span>
+                    </template>
+                  </template>
+                </el-table-column>
+                <el-table-column :label="t('common.status')" width="120">
+                  <template #default="{ row }">
+                    <el-tag size="small" :type="recordStatusTagType(row.status)">
+                      {{ t(`attendance.recordStatus.${row.status}`) }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column width="190">
+                  <template #default="{ row }">
+                    <el-button
+                      v-if="row.status !== 'admin_locked'"
+                      link type="primary" :icon="Edit"
+                      @click="openEditDialog(row)"
+                    >
+                      {{ t('common.edit') }}
+                    </el-button>
+                    <el-button link type="primary" @click="openLog(row)">{{ t('attendance.history') }}</el-button>
+                    <el-button
+                      v-if="isAdmin" link :icon="row.status === 'admin_locked' ? Unlock : Lock"
+                      @click="toggleLock(row)"
+                    >
+                      {{ row.status === 'admin_locked' ? t('attendance.unlock') : t('attendance.lock') }}
+                    </el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('staff.name')" prop="employeeName" min-width="150" />
+        <el-table-column :label="t('attendance.daysWorked')" width="110" align="right">
+          <template #default="{ row }">{{ row.daysWorked }}</template>
+        </el-table-column>
+        <el-table-column :label="t('scheduling.plannedHours')" width="130" align="right">
+          <template #default="{ row }">{{ formatHours(row.plannedMinutes) }}</template>
+        </el-table-column>
+        <el-table-column :label="t('scheduling.workedHours')" width="130" align="right">
+          <template #default="{ row }">
+            <strong>{{ formatHours(row.workedMinutes) }}</strong>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('attendance.deviation')" width="120" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.exceptionCount > 0" size="small" type="danger" effect="light">
+              {{ row.exceptionCount }}
+            </el-tag>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('common.actions')" width="180" align="right">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.pendingIds.length > 0"
+              size="small" type="primary" plain
+              @click="confirmEmployeeAll(row)"
+            >
+              {{ t('attendance.confirmAllEmp') }} ({{ row.pendingIds.length }})
+            </el-button>
+            <el-tag v-else size="small" type="success" effect="plain">{{ t('attendance.allConfirmed') }}</el-tag>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <!-- Mode 2: Flat daily detail list -->
+      <el-table
+        v-else
         :data="records" class="desktop-table" :empty-text="t('attendance.noRecords')"
         @selection-change="(rows: ActualWorkRecord[]) => selectedIds = rows.map((r) => r.id)"
       >
@@ -387,8 +614,15 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column width="170">
+        <el-table-column width="210">
           <template #default="{ row }">
+            <el-button
+              v-if="row.status !== 'admin_locked'"
+              link type="primary" :icon="Edit"
+              @click="openEditDialog(row)"
+            >
+              {{ t('common.edit') }}
+            </el-button>
             <el-button link type="primary" @click="openLog(row)">{{ t('attendance.history') }}</el-button>
             <el-button
               v-if="isAdmin" link :icon="row.status === 'admin_locked' ? Unlock : Lock"
@@ -437,6 +671,13 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
             </span>
           </div>
           <div class="record-card-actions">
+            <el-button
+              v-if="row.status !== 'admin_locked'"
+              link type="primary" :icon="Edit"
+              @click="openEditDialog(row)"
+            >
+              {{ t('common.edit') }}
+            </el-button>
             <el-button link type="primary" @click="openLog(row)">{{ t('attendance.history') }}</el-button>
             <el-button v-if="isAdmin" link @click="toggleLock(row)">
               {{ row.status === 'admin_locked' ? t('attendance.unlock') : t('attendance.lock') }}
@@ -462,6 +703,37 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
         <div v-if="entry.reason" class="log-reason">{{ entry.reason }}</div>
       </div>
       <p v-if="!logEntries.length" class="empty-hint">{{ t('attendance.noHistory') }}</p>
+    </el-dialog>
+
+    <el-dialog
+      v-model="editDialogVisible"
+      :title="`${t('attendance.editRecordTitle')}　${employeeName(editForm.employeeId)} (${editForm.workDate})`"
+      width="440px"
+    >
+      <p class="edit-planned-ref">{{ t('attendance.planned') }}: {{ editForm.plannedSummary }}</p>
+      <el-form label-position="top">
+        <el-form-item>
+          <el-checkbox v-model="editForm.absent">{{ t('attendance.absent') }}</el-checkbox>
+        </el-form-item>
+        <div v-if="!editForm.absent" class="edit-time-grid">
+          <el-form-item :label="t('attendance.actualStart')">
+            <el-time-picker v-model="editForm.actualStart" value-format="HH:mm" format="HH:mm" style="width: 100%" />
+          </el-form-item>
+          <el-form-item :label="t('attendance.actualEnd')">
+            <el-time-picker v-model="editForm.actualEnd" value-format="HH:mm" format="HH:mm" style="width: 100%" />
+          </el-form-item>
+        </div>
+        <el-form-item v-if="!editForm.absent" :label="t('attendance.breakMinutes')">
+          <el-input-number v-model="editForm.actualBreakMinutes" :min="0" :step="15" />
+        </el-form-item>
+        <el-form-item :label="t('attendance.reason')">
+          <el-input v-model="editForm.adjustmentReason" type="textarea" :rows="2" maxlength="200" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editDialogVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="editSaving" @click="saveEditedRecord">{{ t('common.save') }}</el-button>
+      </template>
     </el-dialog>
   </div>
 </template>
@@ -731,6 +1003,26 @@ const periodLabel = computed(() => formatMonthKanji(month.value))
   display: flex;
   gap: 12px;
   margin-top: 6px;
+}
+
+.emp-expand-wrap {
+  padding: 8px 14px 12px;
+  background: var(--surface-alt);
+}
+
+.edit-planned-ref {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  background: var(--surface-alt);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.edit-time-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
 }
 
 @media (max-width: 768px) {

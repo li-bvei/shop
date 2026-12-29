@@ -1,6 +1,7 @@
 from rest_framework import viewsets
 from rest_framework.exceptions import PermissionDenied
 
+from dailyreports.models import CashRegisterDefaults
 from paymentmethods.models import seed_default_payment_methods
 from scheduling.services import seed_default_schedule_setting
 
@@ -23,7 +24,7 @@ class BranchViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = Branch.objects.all()
         user = self.request.user
-        if user.role == user.Role.ADMIN:
+        if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return qs.filter(organization_id=user.organization_id)
         return qs.filter(id=user.branch_id)
 
@@ -39,6 +40,8 @@ class BranchViewSet(viewsets.ModelViewSet):
         )
         seed_default_payment_methods(branch)
         seed_default_schedule_setting(branch)
+        if branch.organization.business_type:
+            CashRegisterDefaults.objects.get_or_create(branch=branch, defaults={'expected_total': 0})
 
     def perform_update(self, serializer):
         self._deny_non_admin_write()

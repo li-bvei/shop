@@ -6,6 +6,8 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from common.permissions import EnforceReadOnlyRolesAndSubscription
+
 from .calculation import DISCLAIMER, find_missing_wage_rule_days, generate_wage_results, month_bounds
 from .models import WageEmployeeResult, WageMonthlyClosing, WageRule
 from .serializers import WageEmployeeResultSerializer, WageMonthlyClosingSerializer, WageRuleSerializer
@@ -24,7 +26,7 @@ class WageRuleViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = WageRule.objects.select_related('employee').all()
         user = self.request.user
-        if user.role == user.Role.ADMIN:
+        if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return qs.filter(employee__branch__organization_id=user.organization_id)
         return qs.filter(employee__branch_id=user.branch_id)
 
@@ -83,7 +85,7 @@ class WageMonthlyClosingViewSet(viewsets.ModelViewSet):
             'employee_results__daily_details',
         )
         user = self.request.user
-        if user.role == user.Role.ADMIN:
+        if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return qs.filter(branch__organization_id=user.organization_id)
         return qs.filter(branch_id=user.branch_id)
 
@@ -149,7 +151,7 @@ class WageMonthlyClosingViewSet(viewsets.ModelViewSet):
             closing.save()
         return Response(self.get_serializer(closing).data)
 
-    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, EnforceReadOnlyRolesAndSubscription])
     def lock(self, request, pk=None):
         if request.user.role != request.user.Role.ADMIN:
             raise PermissionDenied('only admin can lock a wage month.')
@@ -165,7 +167,7 @@ class WageMonthlyClosingViewSet(viewsets.ModelViewSet):
             closing.save()
         return Response(self.get_serializer(closing).data)
 
-    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, EnforceReadOnlyRolesAndSubscription])
     def unconfirm(self, request, pk=None):
         """Symmetric to `unlock`, but for a closing that was confirmed and
         never locked yet — without this, an admin who confirms before
@@ -187,7 +189,7 @@ class WageMonthlyClosingViewSet(viewsets.ModelViewSet):
             closing.save()
         return Response(self.get_serializer(closing).data)
 
-    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, EnforceReadOnlyRolesAndSubscription])
     def unlock(self, request, pk=None):
         if request.user.role != request.user.Role.ADMIN:
             raise PermissionDenied('only admin can unlock a wage month.')
@@ -216,14 +218,14 @@ class WageEmployeeResultViewSet(viewsets.ModelViewSet):
     only ever sees rows for the employee its own account is linked to."""
 
     serializer_class = WageEmployeeResultSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     http_method_names = ['get', 'patch', 'head', 'options']
     filterset_fields = ['closing', 'employee']
 
     def get_queryset(self):
         qs = WageEmployeeResult.objects.select_related('closing', 'employee').prefetch_related('daily_details')
         user = self.request.user
-        if user.role == user.Role.ADMIN:
+        if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return qs.filter(closing__branch__organization_id=user.organization_id)
         if user.role == user.Role.STAFF:
             if not user.staff_member_id:

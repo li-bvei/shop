@@ -1,6 +1,7 @@
 from decimal import Decimal, InvalidOperation
 
 import django_filters
+from django.db import transaction
 from django.db.models import F
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters as drf_filters, viewsets
@@ -45,6 +46,64 @@ class ProductViewSet(viewsets.ModelViewSet):
         if not product:
             return Response(None)
         return Response(self.get_serializer(product).data)
+
+    @action(detail=False, methods=['post'])
+    def bulk_import(self, request):
+        """POST /api/products/bulk_import/ {rows: [...], confirm: bool}"""
+        raw_rows = request.data.get('rows')
+        if not isinstance(raw_rows, list) or not raw_rows:
+            raise ValidationError({'rows': ['Must be a non-empty list.']})
+        if len(raw_rows) > 500:
+            raise ValidationError({'rows': ['Maximum 500 rows per import.']})
+        org = request.user.organization
+        existing_jans = set(
+            Product.objects.filter(organization=org, jan_code__isnull=False).values_list('jan_code', flat=True)
+        )
+        seen_jans = set()
+        to_create = []
+        errors = []
+        for idx, item in enumerate(raw_rows, start=1):
+            if not isinstance(item, dict):
+                errors.append({'row': idx, 'error': 'invalid-row'})
+                continue
+            name = (str(item.get('name') or '')).strip()
+            if not name:
+                errors.append({'row': idx, 'error': 'name-required'})
+                continue
+            jan = (str(item.get('jan_code') or '')).strip() or None
+            if jan and (jan in existing_jans or jan in seen_jans):
+                continue
+            try:
+                selling = Decimal(str(item.get('selling_price') or 0)).quantize(Decimal('1'))
+                cost = Decimal(str(item['cost_price'])).quantize(Decimal('1')) if item.get('cost_price') not in (None, '') else None
+                low = Decimal(str(item['low_stock_threshold'])) if item.get('low_stock_threshold') not in (None, '') else None
+            except (InvalidOperation, ValueError):
+                errors.append({'row': idx, 'error': 'invalid-number'})
+                continue
+            if jan:
+                seen_jans.add(jan)
+            to_create.append(Product(
+                organization=org,
+                jan_code=jan,
+                name=name[:150],
+                category=(str(item.get('category') or '')).strip()[:100],
+                unit=(str(item.get('unit') or '個')).strip()[:20] or '個',
+                selling_price=max(Decimal('0'), selling),
+                cost_price=cost,
+                low_stock_threshold=low,
+                note=(str(item.get('note') or '')).strip()[:255],
+            ))
+        if not request.data.get('confirm'):
+            return Response({
+                'readyCount': len(to_create),
+                'skippedDuplicates': len(raw_rows) - len(to_create) - len(errors),
+                'errors': errors[:30],
+            })
+        if errors:
+            raise ValidationError({'errors': errors[:30]})
+        with transaction.atomic():
+            Product.objects.bulk_create(to_create)
+        return Response({'importedCount': len(to_create)})
 
 
 class StockFilter(django_filters.FilterSet):

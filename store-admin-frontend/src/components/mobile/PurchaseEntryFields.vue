@@ -4,7 +4,9 @@ import { useI18n } from 'vue-i18n'
 import { fetchPurchaseItemSuggestions, type PurchaseItemSuggestion } from '@/api/purchasing'
 import type { Supplier } from '@/api/suppliers'
 import { purchaseAmountPreview, type PurchaseEntryRow } from '@/utils/purchaseEntry'
+import { TAX_RATES } from '@/utils/accounting'
 import { formatCurrency } from '@/utils/format'
+import { useAuthStore } from '@/stores/auth'
 import MobileNumberInput from '@/components/mobile/MobileNumberInput.vue'
 
 /** The vertical purchase fields, used both for the always-open "new record"
@@ -12,8 +14,10 @@ import MobileNumberInput from '@/components/mobile/MobileNumberInput.vue'
  * suggestions are an always-visible tappable list (not a floating dropdown
  * that a thumb or the keyboard would cover). */
 const row = defineModel<PurchaseEntryRow>('row', { required: true })
-defineProps<{ suppliers: Supplier[] }>()
+const props = defineProps<{ suppliers: Supplier[] }>()
 const { t } = useI18n()
+const auth = useAuthStore()
+const showTax = computed(() => auth.hasFeature('tax'))
 const uid = useId()
 
 const amount = computed(() => purchaseAmountPreview(row.value))
@@ -33,7 +37,11 @@ async function loadSuggestions(query: string) {
   suggestions.value = results.slice(0, 6)
   if (!query) knownItemNames.value = new Set(results.map((r) => r.itemName))
 }
-watch(() => row.value.supplierId, () => {
+watch(() => row.value.supplierId, (sid) => {
+  if (sid && showTax.value) {
+    const sup = props.suppliers.find((s) => s.id === sid)
+    if (sup?.defaultTaxRate && !row.value.taxRate) row.value.taxRate = sup.defaultTaxRate
+  }
   suggestions.value = []
   knownItemNames.value = new Set()
   void loadSuggestions('')
@@ -73,6 +81,19 @@ defineExpose({ focusItemName: () => itemInput.value?.focus(), noteAdded, isNewIt
         <option value="">{{ t('purchasing.supplierPlaceholder') }}</option>
         <option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option>
       </select>
+    </div>
+    <div class="pef-field">
+      <label class="pef-label" :for="`${uid}-type`">{{ t('purchasing.recordTypeLabel') }}</label>
+      <div :style="showTax ? 'display: grid; grid-template-columns: 1fr 1fr; gap: 8px' : undefined">
+        <select :id="`${uid}-type`" v-model="row.recordType" class="pef-input">
+          <option value="purchase">{{ t('purchasing.typePurchase') }}</option>
+          <option value="return">{{ t('purchasing.typeReturn') }}</option>
+        </select>
+        <select v-if="showTax" :id="`${uid}-tax`" v-model="row.taxRate" class="pef-input">
+          <option value="">{{ t('accounting.taxRateOptional') }}</option>
+          <option v-for="rate in TAX_RATES" :key="rate" :value="rate">{{ t(`accounting.taxRates.${rate}`) }}</option>
+        </select>
+      </div>
     </div>
     <div class="pef-field">
       <label class="pef-label" :for="`${uid}-item`">{{ t('purchasing.itemName') }}</label>

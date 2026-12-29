@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { Plus, EditPen, Delete, Key } from '@element-plus/icons-vue'
 import { ApiError } from '@/api/http'
 import {
   fetchPlatformOrganizations,
+  fetchPlatformRegistrations,
   fetchOrganizationUsers,
   setOrganizationFeature,
   setPlatformUserActive,
@@ -23,10 +25,16 @@ import {
   type PlatformUser,
   type PlatformBranch,
 } from '@/api/platform'
+import PlatformRegistrationsPanel from '@/components/PlatformRegistrationsPanel.vue'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 
 const { t, locale } = useI18n()
+const route = useRoute()
 const { loading, run } = useDelayedLoading()
+const activeTab = ref<'orgs' | 'registrations'>(
+  route.query.tab === 'registrations' ? 'registrations' : 'orgs',
+)
+const pendingRegCount = ref(0)
 const orgs = ref<PlatformOrg[]>([])
 const savingKey = ref('')
 const usersByOrg = reactive<Record<number, PlatformUser[]>>({})
@@ -50,8 +58,17 @@ function branchLabel(branchId: string | null, orgId: number) {
 
 async function load() {
   await run(async () => {
-    orgs.value = await fetchPlatformOrganizations()
+    const [orgList, regSummary] = await Promise.all([
+      fetchPlatformOrganizations(),
+      fetchPlatformRegistrations('pending'),
+    ])
+    orgs.value = orgList
+    pendingRegCount.value = regSummary.pendingCount
   })
+}
+
+function handleRegistrationApproved(org: PlatformOrg) {
+  orgs.value = [...orgs.value, org]
 }
 
 async function ensureBranchesLoaded(orgId: number) {
@@ -190,7 +207,7 @@ const accountDialogOrg = ref<PlatformOrg | null>(null)
 const accountEditingId = ref<number | null>(null)
 const accountSubmitting = ref(false)
 const accountFormRef = ref<FormInstance>()
-const accountForm = reactive<{ account: string; password: string; displayName: string; role: 'admin' | 'branch'; branchId: string | null }>({
+const accountForm = reactive<{ account: string; password: string; displayName: string; role: 'admin' | 'branch' | 'accountant'; branchId: string | null }>({
   account: '', password: '', displayName: '', role: 'branch', branchId: null,
 })
 const accountRules = computed<FormRules>(() => ({
@@ -444,6 +461,52 @@ async function handleSubmitNewOrg() {
   })
 }
 
+// ---- Subscription / Plan ---------------------------------------------------
+
+const subDialogVisible = ref(false)
+const subDialogOrg = ref<PlatformOrg | null>(null)
+const subSubmitting = ref(false)
+const subForm = reactive({
+  plan: 'starter',
+  subscriptionStatus: 'active',
+  expiresAt: '' as string | null,
+})
+
+function openSubscriptionDialog(org: PlatformOrg) {
+  subDialogOrg.value = org
+  subForm.plan = org.plan || 'starter'
+  subForm.subscriptionStatus = org.subscriptionStatus || 'active'
+  subForm.expiresAt = org.expiresAt
+  subDialogVisible.value = true
+}
+
+function subStatusTagType(status: string): 'success' | 'warning' | 'danger' | 'info' {
+  if (status === 'active') return 'success'
+  if (status === 'trial') return 'info'
+  if (status === 'readonly_expired') return 'warning'
+  return 'danger'
+}
+
+async function handleSaveSubscription() {
+  if (!subDialogOrg.value) return
+  subSubmitting.value = true
+  try {
+    const updated = await updatePlatformOrganization(subDialogOrg.value.id, {
+      plan: subForm.plan,
+      subscriptionStatus: subForm.subscriptionStatus,
+      expiresAt: subForm.expiresAt || null,
+    })
+    const idx = orgs.value.findIndex((o) => o.id === updated.id)
+    if (idx !== -1) orgs.value[idx] = updated
+    ElMessage.success(t('platformFeatures.saved'))
+    subDialogVisible.value = false
+  } catch {
+    ElMessage.error(t('platformFeatures.saveFailed'))
+  } finally {
+    subSubmitting.value = false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -455,19 +518,45 @@ onMounted(load)
           <h2>{{ t('platformFeatures.title') }}</h2>
           <p>{{ t('platformFeatures.intro') }}</p>
         </div>
-        <el-button type="primary" :icon="Plus" @click="openNewOrg">{{ t('platformFeatures.newOrg') }}</el-button>
+        <el-button v-if="activeTab === 'orgs'" type="primary" :icon="Plus" @click="openNewOrg">
+          {{ t('platformFeatures.newOrg') }}
+        </el-button>
       </div>
+      <el-tabs v-model="activeTab" class="manage-tabs">
+        <el-tab-pane :label="t('platformFeatures.tabOrgs')" name="orgs" />
+        <el-tab-pane name="registrations">
+          <template #label>
+            <span>{{ t('platformFeatures.tabRegistrations') }}</span>
+            <el-badge v-if="pendingRegCount > 0" :value="pendingRegCount" class="tab-badge" />
+          </template>
+        </el-tab-pane>
+      </el-tabs>
     </div>
 
+    <PlatformRegistrationsPanel
+      v-if="activeTab === 'registrations'"
+      @approved="handleRegistrationApproved"
+      @pending-count-change="(n) => (pendingRegCount = n)"
+    />
+
+    <template v-else>
     <div v-for="org in orgs" :key="org.id" class="card org-card">
       <div class="org-head">
         <div>
           <span class="org-name">{{ orgName(org) }}</span>
           <el-button circle text :icon="EditPen" size="small" @click="handleRenameOrg(org)" />
           <span class="org-meta">{{ org.code }} · {{ t('platformFeatures.branchCount', { n: org.branchCount }) }}</span>
+          <el-tag size="small" type="info" effect="plain" round>{{ org.plan }}</el-tag>
+          <el-tag size="small" :type="subStatusTagType(org.effectiveSubscriptionStatus)" round>
+            {{ t(`platformFeatures.subStatus.${org.effectiveSubscriptionStatus}`) }}
+          </el-tag>
+          <span v-if="org.expiresAt" class="org-meta">~{{ org.expiresAt }}</span>
           <el-tag v-if="!org.active" size="small" type="danger" round>{{ t('platformFeatures.suspended') }}</el-tag>
         </div>
         <div class="org-actions">
+          <el-button size="small" text @click="openSubscriptionDialog(org)">
+            {{ t('platformFeatures.subscriptionBtn') }}
+          </el-button>
           <el-switch
             :model-value="org.active"
             :loading="savingKey === `org-active:${org.id}`"
@@ -543,6 +632,7 @@ onMounted(load)
         <p v-if="(usersByOrg[org.id] ?? []).length === 0" class="empty">—</p>
       </div>
     </div>
+    </template>
 
     <el-dialog @closed="newOrgFormRef?.clearValidate()" v-model="newOrgDialogVisible" :close-on-click-modal="false" :title="t('platformFeatures.newOrg')" width="480px">
       <el-form ref="newOrgFormRef" :model="newOrgForm" :rules="newOrgRules" label-position="top">
@@ -614,6 +704,7 @@ onMounted(load)
         <el-form-item :label="t('settings.accountRole')">
           <el-radio-group v-model="accountForm.role" :disabled="!!accountEditingId">
             <el-radio-button value="branch">{{ t('settings.accountRoleBranch') }}</el-radio-button>
+            <el-radio-button value="accountant">{{ t('settings.accountRoleAccountant') }}</el-radio-button>
             <el-radio-button value="admin">{{ t('settings.accountRoleAdmin') }}</el-radio-button>
           </el-radio-group>
         </el-form-item>
@@ -626,6 +717,39 @@ onMounted(load)
       <template #footer>
         <el-button @click="accountDialogVisible = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="accountSubmitting" @click="handleSubmitAccount">{{ t('common.confirm') }}</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="subDialogVisible" :title="t('platformFeatures.subscriptionTitle')" width="420px">
+      <el-form :model="subForm" label-position="top">
+        <el-form-item :label="t('platformFeatures.planLabel')">
+          <el-select v-model="subForm.plan" style="width: 100%">
+            <el-option value="starter" label="Starter" />
+            <el-option value="growth" label="Growth" />
+            <el-option value="multi_store" label="Multi-store" />
+            <el-option value="custom" label="Custom" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('platformFeatures.statusLabel')">
+          <el-select v-model="subForm.subscriptionStatus" style="width: 100%">
+            <el-option value="trial" :label="t('platformFeatures.subStatus.trial')" />
+            <el-option value="active" :label="t('platformFeatures.subStatus.active')" />
+            <el-option value="readonly_expired" :label="t('platformFeatures.subStatus.readonly_expired')" />
+            <el-option value="suspended" :label="t('platformFeatures.subStatus.suspended')" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('platformFeatures.expiresAtLabel')">
+          <el-date-picker
+            v-model="subForm.expiresAt"
+            type="date"
+            value-format="YYYY-MM-DD"
+            clearable
+            style="width: 100%"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="subDialogVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="subSubmitting" @click="handleSaveSubscription">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -790,5 +914,17 @@ onMounted(load)
   color: var(--text-tertiary);
   font-size: 13px;
   margin: 4px 0 0;
+}
+
+.manage-tabs {
+  margin-top: 12px;
+}
+
+.manage-tabs :deep(.el-tabs__header) {
+  margin-bottom: 0;
+}
+
+.tab-badge {
+  margin-left: 6px;
 }
 </style>

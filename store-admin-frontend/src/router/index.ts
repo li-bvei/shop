@@ -1,4 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import i18n from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 import { getGuestToken } from '@/api/guest'
 import { FEATURE_DISABLED_EVENT, SESSION_EXPIRED_EVENT } from '@/api/http'
@@ -11,7 +13,9 @@ export function homeRoute() {
   const auth = useAuthStore()
   if (auth.isSuperuser) return { name: 'platform-overview' }
   if (auth.role === 'staff') {
-    return auth.enabledFeatures.includes('scheduling') ? { name: 'my-availability' } : { name: 'guide' }
+    if (auth.enabledFeatures.includes('scheduling')) return { name: 'my-availability' }
+    if (auth.enabledFeatures.includes('attendance')) return { name: 'my-attendance' }
+    return { name: 'guide' }
   }
   return { name: 'dashboard' }
 }
@@ -23,6 +27,12 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: () => import('@/views/LoginView.vue'),
+      meta: { public: true },
+    },
+    {
+      path: '/register',
+      name: 'register',
+      component: () => import('@/views/RegisterView.vue'),
       meta: { public: true },
     },
     {
@@ -90,31 +100,37 @@ const router = createRouter({
           path: 'dashboard',
           name: 'dashboard',
           component: () => import('@/views/DashboardView.vue'),
-          meta: { roles: ['admin', 'branch'] },
+          meta: { roles: ['admin', 'branch', 'accountant'] },
         },
         {
           path: 'monthly-analysis',
           name: 'monthly-analysis',
           component: () => import('@/views/MonthlyAnalysisView.vue'),
-          meta: { roles: ['admin', 'branch'] },
+          meta: { roles: ['admin', 'branch', 'accountant'] },
         },
         {
           path: 'daily-report',
           name: 'daily-report',
           component: () => import('@/views/DailyReportView.vue'),
-          meta: { roles: ['admin', 'branch'] },
+          meta: { roles: ['admin', 'branch', 'accountant'] },
         },
         {
           path: 'purchasing',
           name: 'purchasing',
           component: () => import('@/views/PurchasingView.vue'),
-          meta: { roles: ['admin', 'branch'], feature: 'purchasing' },
+          meta: { roles: ['admin', 'branch', 'accountant'], feature: 'purchasing' },
         },
         {
           path: 'suppliers',
           name: 'suppliers',
           component: () => import('@/views/SuppliersView.vue'),
-          meta: { roles: ['admin', 'branch'], feature: 'suppliers' },
+          meta: { roles: ['admin', 'branch', 'accountant'], feature: 'suppliers' },
+        },
+        {
+          path: 'billing',
+          name: 'billing',
+          component: () => import('@/views/BillingView.vue'),
+          meta: { roles: ['admin', 'branch', 'accountant'], feature: 'billing' },
         },
         {
           path: 'products',
@@ -144,13 +160,13 @@ const router = createRouter({
           path: 'attendance',
           name: 'attendance',
           component: () => import('@/views/AttendanceView.vue'),
-          meta: { roles: ['admin', 'branch'], feature: 'scheduling' },
+          meta: { roles: ['admin', 'branch'], feature: 'attendance' },
         },
         {
           path: 'wages',
           name: 'wages',
           component: () => import('@/views/WagesView.vue'),
-          meta: { roles: ['admin', 'branch'], feature: 'wages' },
+          meta: { roles: ['admin', 'branch', 'accountant'], feature: 'wages' },
         },
         {
           path: 'promotions',
@@ -170,12 +186,11 @@ const router = createRouter({
         },
         {
           // The operating guide is open to every signed-in role, including
-          // staff — a staff account's chapters are the ones about its own
-          // screens (see utils/guide/guideContent.ts).
+          // staff and accountant — chapters filter by role & modules.
           path: 'guide',
           name: 'guide',
           component: () => import('@/views/GuideView.vue'),
-          meta: { roles: ['admin', 'branch', 'staff'] },
+          meta: { roles: ['admin', 'branch', 'staff', 'accountant'] },
         },
         {
           path: 'settings',
@@ -199,7 +214,7 @@ const router = createRouter({
           path: 'my-attendance',
           name: 'my-attendance',
           component: () => import('@/views/staff/MyAttendanceView.vue'),
-          meta: { roles: ['staff'], feature: 'scheduling' },
+          meta: { roles: ['staff'], feature: 'attendance' },
         },
         {
           path: 'my-wages',
@@ -211,7 +226,7 @@ const router = createRouter({
           path: 'my-password',
           name: 'my-password',
           component: () => import('@/views/staff/MyPasswordView.vue'),
-          meta: { roles: ['staff'] },
+          meta: { roles: ['staff', 'accountant'] },
         },
         {
           path: 'feature-unavailable',
@@ -279,10 +294,14 @@ router.beforeEach((to) => {
 
 // A stored session that can no longer be refreshed used to leave the app
 // "logged in" with every request failing until a manual reload.
-window.addEventListener(SESSION_EXPIRED_EVENT, () => {
+window.addEventListener(SESSION_EXPIRED_EVENT, (event) => {
   const auth = useAuthStore()
   if (!auth.isLoggedIn) return
-  auth.logout()
+  const demoReset = Boolean((event as CustomEvent<{ demoReset?: boolean }>).detail?.demoReset)
+  auth.logout({ notifyServer: false })
+  if (demoReset) {
+    ElMessage.warning(i18n.global.t('login.demoSessionReset'))
+  }
   const current = router.currentRoute.value
   if (!current.meta.public) router.replace({ name: 'login', query: { redirect: current.fullPath } })
 })

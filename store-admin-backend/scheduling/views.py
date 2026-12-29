@@ -8,7 +8,7 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from common.permissions import ScopedBranchFieldsMixin
+from common.permissions import EnforceReadOnlyRolesAndSubscription, ScopedBranchFieldsMixin
 from staff.models import StaffMember
 
 from . import attendance
@@ -105,7 +105,7 @@ class SchedulePeriodViewSet(viewsets.ModelViewSet):
     from staff until the manager publishes it."""
 
     serializer_class = SchedulePeriodSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_fields = ['branch', 'status']
 
     def get_queryset(self):
@@ -248,7 +248,7 @@ class AvailabilityRequestViewSet(viewsets.ModelViewSet):
     staff submitted); staff manages only its own rows."""
 
     serializer_class = AvailabilityRequestSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_fields = ['period', 'employee']
 
     def get_queryset(self):
@@ -291,7 +291,7 @@ class ShiftViewSet(viewsets.ModelViewSet):
     shifts, and only from periods that have actually been published."""
 
     serializer_class = ShiftSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_fields = ['period', 'branch', 'employee', 'work_date']
 
     def get_queryset(self):
@@ -393,7 +393,7 @@ class ActualWorkRecordViewSet(ScopedBranchFieldsMixin, viewsets.ModelViewSet):
     page must render)."""
 
     serializer_class = ActualWorkRecordSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_class = ActualWorkRecordFilter
 
     def get_queryset(self):
@@ -605,7 +605,7 @@ class AttendancePunchViewSet(AttendanceScopedMixin, mixins.CreateModelMixin, mix
     """
 
     serializer_class = AttendancePunchSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_class = AttendancePunchFilter
     http_method_names = ['get', 'post', 'head', 'options']
 
@@ -692,7 +692,7 @@ class AttendanceCorrectionRequestViewSet(AttendanceScopedMixin, mixins.CreateMod
     """
 
     serializer_class = AttendanceCorrectionRequestSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_class = AttendanceCorrectionRequestFilter
     http_method_names = ['get', 'post', 'head', 'options']
 
@@ -795,7 +795,7 @@ class AttendanceChangeLogViewSet(AttendanceScopedMixin, mixins.ListModelMixin,
     route here at any role, including admin."""
 
     serializer_class = AttendanceChangeLogSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, EnforceReadOnlyRolesAndSubscription]
     filterset_class = AttendanceChangeLogFilter
     http_method_names = ['get', 'head', 'options']
 

@@ -26,6 +26,8 @@ import { fetchStaffByBranch, type StaffMember } from '@/api/staff'
 import { personInChargeChoices, staffDisplayName } from '@/utils/staffNames'
 import { fetchCashRegisterDefaults, updateCashRegisterDefaults, type CashRegisterDefaults } from '@/api/cashRegisterDefaults'
 import { formatCurrency, formatNumber, formatSignedCurrency } from '@/utils/format'
+import { EXPENSE_CATEGORIES, TAX_RATES } from '@/utils/accounting'
+import { useAuthStore } from '@/stores/auth'
 import { apiErrorText } from '@/api/http'
 
 /**
@@ -50,6 +52,8 @@ const emit = defineEmits<{ save: []; history: [] }>()
 const data = defineModel<DailyReportFormData>('data', { required: true })
 
 const { t } = useI18n()
+const auth = useAuthStore()
+const showTax = computed(() => auth.hasFeature('tax'))
 
 const STEPS = ['mStepBasic', 'mStepPayment', 'mStepCash', 'mStepExpense', 'mStepConfirm'] as const
 const step = ref(0)
@@ -326,9 +330,34 @@ function applyQuickSuggestion(s: ExpenseSuggestion) {
         </div>
         <MobileNumberInput v-model="row.amount" :label="t('dailyReport.amount')" prefix="¥" :disabled="readonly" />
         <div class="dmf-field">
+          <label class="dmf-label" :for="`dmf-cat-${index}`">{{ t('accounting.categoryPlaceholder') }}</label>
+          <select :id="`dmf-cat-${index}`" v-model="row.category" class="dmf-text" :disabled="readonly">
+            <option value="">{{ t('accounting.categoryPlaceholder') }}</option>
+            <option v-for="cat in EXPENSE_CATEGORIES" :key="cat" :value="cat">{{ t(`accounting.categories.${cat}`) }}</option>
+          </select>
+        </div>
+        <div v-if="showTax" class="dmf-field">
+          <label class="dmf-label" :for="`dmf-tax-${index}`">{{ t('accounting.taxRate') }}</label>
+          <select :id="`dmf-tax-${index}`" v-model="row.taxRate" class="dmf-text" :disabled="readonly">
+            <option value="">{{ t('accounting.taxRateOptional') }}</option>
+            <option v-for="rate in TAX_RATES" :key="rate" :value="rate">{{ t(`accounting.taxRates.${rate}`) }}</option>
+          </select>
+        </div>
+        <div class="dmf-field">
           <label class="dmf-label" :for="`dmf-purpose-${index}`">{{ t('dailyReport.purpose') }}</label>
           <input :id="`dmf-purpose-${index}`" v-model="row.purpose" class="dmf-text" type="text" autocomplete="off" :disabled="readonly">
         </div>
+      </div>
+      <div class="dmf-field" style="margin-top: 12px">
+        <label class="dmf-label" for="dmf-report-note">{{ t('dailyReport.noteTitle') }}</label>
+        <textarea
+          id="dmf-report-note"
+          v-model="data.note"
+          class="dmf-text"
+          rows="2"
+          :placeholder="t('dailyReport.notePlaceholder')"
+          :disabled="readonly"
+        />
       </div>
       <button v-if="!readonly" type="button" class="dmf-btn dmf-btn-ghost dmf-btn-wide" @click="addExpenseRow">
         <el-icon><Plus /></el-icon>{{ t('dailyReport.addExpenseRow') }}

@@ -15,6 +15,7 @@
     "test:shift-time": "node --experimental-strip-types --test tests/shiftTime.test.ts",
     "test:lottery-entry": "node --experimental-strip-types --test tests/lotteryEntry.test.ts",
     "test:numeric-input": "node --experimental-strip-types --test tests/numericInput.test.ts",
+    "test:i18n": "node --experimental-strip-types --test tests/i18nCompile.test.ts",
     "lint": "run-s \"lint:*\"",
     "lint:oxlint": "oxlint . --fix",
     "lint:eslint": "eslint . --fix --cache",

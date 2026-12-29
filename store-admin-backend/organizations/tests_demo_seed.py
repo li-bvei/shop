@@ -20,7 +20,7 @@ from accounts.models import User
 from branches.models import Branch
 from dailyreports.models import DailyReport
 from inventory.models import Product
-from organizations.demo import DEMO_ORG_CODE, DEMO_PREFIX
+from organizations.demo import DEMO_ORG_CODE, is_demo_organization
 from organizations.management.commands.seed_customer_demo import months_before
 from organizations.models import Organization
 from paymentmethods.models import seed_default_payment_methods
@@ -101,15 +101,17 @@ class DemoSeedIsolationTests(RealTenantMixin, TestCase):
         self.real_user.refresh_from_db()
         self.assertTrue(self.real_user.check_password('realpass123'))
 
-    def test_every_demo_object_is_labelled(self):
-        # So a leftover row, or a screenshot from a sales call, is
-        # identifiable at a glance as not-real.
+    def test_every_demo_object_is_isolated_without_artificial_prefix(self):
+        # Demo identity is enforced structurally by organization code (which
+        # drives the standing UI banner), while store/staff/supplier display
+        # names stay natural Osaka business names without an artificial prefix.
+        self.assertTrue(is_demo_organization(demo_org()))
         for branch in demo_org().branches.all():
-            self.assertIn(DEMO_PREFIX, branch.name_ja)
+            self.assertNotIn('DEMO', branch.name_ja)
         for member in StaffMember.objects.filter(branch__organization=demo_org()):
-            self.assertIn(DEMO_PREFIX, member.name)
+            self.assertNotIn('DEMO', member.name)
         for supplier in Supplier.objects.filter(organization=demo_org()):
-            self.assertIn(DEMO_PREFIX, supplier.name)
+            self.assertNotIn('DEMO', supplier.name)
 
     def test_demo_accounts_belong_only_to_the_demo_organization(self):
         for user in User.objects.filter(username__startswith='demo-'):
@@ -297,7 +299,7 @@ class DemoSeedStaffAccountTests(TestCase):
         user = self.staff_user()
         self.assertIsNotNone(user.staff_member_id, 'demo-staff must point at a StaffMember')
         self.assertEqual(user.staff_member.branch_id, user.branch_id)
-        self.assertIn(DEMO_PREFIX, user.staff_member.name)
+        self.assertEqual(user.staff_member.branch.organization_id, demo_org().id)
 
     def test_the_linked_employee_belongs_to_the_demo_tenant(self):
         user = self.staff_user()

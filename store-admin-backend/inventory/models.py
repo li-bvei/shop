@@ -13,11 +13,11 @@ class Product(models.Model):
     organization = models.ForeignKey(
         'organizations.Organization', on_delete=models.PROTECT, related_name='products',
     )
-    # Blank allowed for items without a barcode (e.g. loose produce); when
-    # present it's looked up by checkout/receiving scanner input, so it
-    # only needs to be unique among the *non-blank* rows of one
-    # Organization (see the partial unique constraint below).
-    jan_code = models.CharField(max_length=32, blank=True, db_index=True)
+    # Null allowed for items without a barcode (e.g. loose produce). Stored as
+    # NULL rather than '' so MySQL's unconditional UNIQUE(organization, jan_code)
+    # enforces barcode uniqueness at the database level while allowing unlimited
+    # barcodeless products (MySQL ignores conditional unique constraints).
+    jan_code = models.CharField(max_length=32, null=True, blank=True, db_index=True)
     name = models.CharField(max_length=150)
     category = models.CharField(max_length=100, blank=True)
     unit = models.CharField(max_length=20, default='个')
@@ -32,10 +32,15 @@ class Product(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=['organization', 'jan_code'],
-                condition=~models.Q(jan_code=''),
                 name='unique_jan_code_per_organization',
             ),
         ]
+
+    def save(self, *args, **kwargs):
+        if self.jan_code is not None:
+            cleaned = self.jan_code.strip()
+            self.jan_code = cleaned or None
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name

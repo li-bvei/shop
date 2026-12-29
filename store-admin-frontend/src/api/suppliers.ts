@@ -1,4 +1,11 @@
 import { http } from './http'
+import type { TaxRate } from '@/utils/accounting'
+
+export interface SupplierPaymentStatus {
+  paid: boolean
+  paidDate: string | null
+  note: string
+}
 
 export interface Supplier {
   id: string
@@ -14,6 +21,8 @@ export interface Supplier {
   accountType: string
   accountNumber: string
   accountHolderFurigana: string
+  invoiceNumber: string
+  defaultTaxRate: TaxRate
   note: string
   /** Manual override for this month's payable amount; null means auto-sum from purchase records. */
   payableOverride: number | null
@@ -21,6 +30,7 @@ export interface Supplier {
   monthlyPayable: number
   /** Same month's payable broken down per store branch — admin only (empty for a branch account), independent of the `branchId` filter passed to fetchSuppliers, and omits branches with nothing owed. */
   branchPayables: { branchId: string; amount: number }[]
+  paymentStatus: SupplierPaymentStatus
 }
 
 interface SupplierDto {
@@ -37,10 +47,13 @@ interface SupplierDto {
   account_type: string
   account_number: string
   account_holder_furigana: string
+  invoice_number?: string
+  default_tax_rate?: TaxRate
   note: string
   payable_override: number | null
   monthly_payable: number
   branch_payables: { branch_id: string; amount: number }[]
+  payment_status?: { paid: boolean; paid_date: string | null; note: string }
 }
 
 function fromDto(dto: SupplierDto): Supplier {
@@ -58,14 +71,23 @@ function fromDto(dto: SupplierDto): Supplier {
     accountType: dto.account_type,
     accountNumber: dto.account_number,
     accountHolderFurigana: dto.account_holder_furigana,
+    invoiceNumber: dto.invoice_number ?? '',
+    defaultTaxRate: (dto.default_tax_rate ?? '') as TaxRate,
     note: dto.note,
     payableOverride: dto.payable_override,
     monthlyPayable: dto.monthly_payable,
     branchPayables: dto.branch_payables.map((row) => ({ branchId: row.branch_id, amount: row.amount })),
+    paymentStatus: {
+      paid: dto.payment_status?.paid ?? false,
+      paidDate: dto.payment_status?.paid_date ?? null,
+      note: dto.payment_status?.note ?? '',
+    },
   }
 }
 
-function toDto(payload: Omit<Supplier, 'id' | 'monthlyPayable' | 'branchPayables'>) {
+type SupplierWrite = Omit<Supplier, 'id' | 'monthlyPayable' | 'branchPayables' | 'paymentStatus'>
+
+function toDto(payload: SupplierWrite) {
   return {
     name: payload.name,
     category: payload.category,
@@ -79,6 +101,8 @@ function toDto(payload: Omit<Supplier, 'id' | 'monthlyPayable' | 'branchPayables
     account_type: payload.accountType,
     account_number: payload.accountNumber,
     account_holder_furigana: payload.accountHolderFurigana,
+    invoice_number: payload.invoiceNumber,
+    default_tax_rate: payload.defaultTaxRate,
     note: payload.note,
     payable_override: payload.payableOverride,
   }
@@ -95,12 +119,12 @@ export async function fetchSuppliers(params: { month?: string; branchId?: string
 // monthlyPayable is server-computed (a DB-side sum of purchase records —
 // see SupplierSerializer.get_monthly_payable), never something a create/
 // update request supplies.
-export async function createSupplier(payload: Omit<Supplier, 'id' | 'monthlyPayable' | 'branchPayables'>): Promise<Supplier> {
+export async function createSupplier(payload: SupplierWrite): Promise<Supplier> {
   const dto = await http.post<SupplierDto>('/suppliers/', toDto(payload))
   return fromDto(dto)
 }
 
-export async function updateSupplier(id: string, payload: Omit<Supplier, 'id' | 'monthlyPayable' | 'branchPayables'>): Promise<void> {
+export async function updateSupplier(id: string, payload: SupplierWrite): Promise<void> {
   await http.patch(`/suppliers/${id}/`, toDto(payload))
 }
 
@@ -117,4 +141,19 @@ export async function setSupplierPayableOverride(
   const query = new URLSearchParams({ month })
   if (branchId) query.set('branch', branchId)
   await http.patch(`/suppliers/${id}/monthly-payable/?${query}`, { amount: value })
+}
+
+export async function setSupplierPaymentStatus(
+  id: string,
+  payload: { paid: boolean; paidDate?: string | null; note?: string },
+  month: string,
+  branchId?: string,
+): Promise<SupplierPaymentStatus> {
+  const query = new URLSearchParams({ month })
+  if (branchId) query.set('branch', branchId)
+  const res = await http.patch<{ paid: boolean; paid_date: string | null; note: string }>(
+    `/suppliers/${id}/payment-status/?${query}`,
+    { paid: payload.paid, paid_date: payload.paidDate ?? null, note: payload.note ?? '' },
+  )
+  return { paid: res.paid, paidDate: res.paid_date, note: res.note }
 }

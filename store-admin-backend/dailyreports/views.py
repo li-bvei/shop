@@ -1,6 +1,10 @@
+from datetime import timedelta
+from decimal import Decimal
+
 from django.contrib.auth.hashers import check_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -9,7 +13,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from branches.models import Branch
+from common.audit import log_audit
+from common.monthly_lock import assert_month_open
 from common.permissions import BranchScopedQuerysetMixin, branches_in_scope
+from paymentmethods.models import PaymentMethodDef
 
 from .models import CashRegisterDefaults, DailyReport, DailyReportHistory
 from .report_lock import UNLOCK_TOKEN_TTL_SECONDS, issue_unlock_token, unlock_token_is_valid
@@ -33,14 +40,62 @@ class DailyReportViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
         if not unlock_token_is_valid(self.request):
             raise PermissionDenied('report-locked')
 
+    @staticmethod
+    def _record_history_snapshot(report, user):
+        cash = PaymentMethodDef.objects.filter(branch_id=report.branch_id, protected=True).first()
+        cash_amount = Decimal(str((report.payment_amounts or {}).get(str(cash.id), 0))) if cash else Decimal(0)
+        expenses = sum(Decimal(str(e.get('amount', 0) or 0)) for e in (report.expenses or []))
+        DailyReportHistory.objects.create(
+            branch_id=report.branch_id,
+            date=report.date,
+            edited_by=user,
+            edited_by_name=user.username,
+            person_in_charge=report.person_in_charge,
+            total_revenue=report.total_revenue,
+            cash_remaining=cash_amount - expenses,
+            data={
+                'personInCharge': str(report.person_in_charge_id) if report.person_in_charge_id else '',
+                'totalRevenue': int(report.total_revenue),
+                'totalCustomers': report.total_customers,
+                'groupCount': report.group_count,
+                'morningRevenue': int(report.morning_revenue),
+                'morningCustomers': report.morning_customers,
+                'morningGroupCount': report.morning_group_count,
+                'paymentAmounts': report.payment_amounts or {},
+                'expenses': report.expenses or [],
+                'cashRegisterCounts': report.cash_register_counts or {},
+                'cashRegisterFloat': report.cash_register_float or {},
+                'note': report.note or '',
+            },
+        )
+
     def perform_create(self, serializer):
-        self._enforce_report_lock(serializer.validated_data.get('date'))
-        super().perform_create(serializer)
+        target_date = serializer.validated_data.get('date')
+        user = self.request.user
+        branch = serializer.validated_data.get('branch')
+        branch_id = branch.id if branch else user.branch_id
+        assert_month_open(branch_id, target_date)
+        self._enforce_report_lock(target_date)
+        with transaction.atomic():
+            super().perform_create(serializer)
+            self._record_history_snapshot(serializer.instance, user)
 
     def perform_update(self, serializer):
-        date = serializer.validated_data.get('date') or serializer.instance.date
-        self._enforce_report_lock(date)
-        super().perform_update(serializer)
+        original_date = serializer.instance.date
+        target_date = serializer.validated_data.get('date') or original_date
+        assert_month_open(serializer.instance.branch_id, original_date)
+        assert_month_open(serializer.instance.branch_id, target_date)
+        self._enforce_report_lock(original_date)
+        if target_date != original_date:
+            self._enforce_report_lock(target_date)
+        with transaction.atomic():
+            super().perform_update(serializer)
+            self._record_history_snapshot(serializer.instance, self.request.user)
+
+    def perform_destroy(self, instance):
+        assert_month_open(instance.branch_id, instance.date)
+        self._enforce_report_lock(instance.date)
+        super().perform_destroy(instance)
 
     @action(detail=False, methods=['get'])
     def previous(self, request):
@@ -64,9 +119,10 @@ class DailyReportViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'])
     def expense_suggestions(self, request):
-        """Item-name autocomplete for the 报销明细 rows, ranked by the same
-        frequency+recency score used elsewhere, built from every expense
-        line ever recorded for the branch (live reports + full history)."""
+        """Item-name autocomplete for the 报销明细 rows, ranked by frequency +
+        recency. Bounded to the last 180 days of live DailyReports (instead of
+        scanning every historical report + unbounded DailyReportHistory blobs)
+        so memory stays flat on small servers as tenants accumulate years of data."""
         branch_id = request.query_params.get('branch')
         if request.user.role != request.user.Role.ADMIN:
             branch_id = request.user.branch_id
@@ -76,31 +132,42 @@ class DailyReportViewSet(BranchScopedQuerysetMixin, viewsets.ModelViewSet):
         if not branches_in_scope(request.user).filter(id=branch_id).exists():
             return Response([])
 
+        today = timezone.localdate()
+        cutoff = today - timedelta(days=180)
         records = []
-        for report in DailyReport.objects.filter(branch_id=branch_id):
-            for e in report.expenses or []:
-                records.append((e.get('itemName', ''), e.get('amount', 0), e.get('purpose', ''), report.date))
-        for hist in DailyReportHistory.objects.filter(branch_id=branch_id):
-            for e in (hist.data or {}).get('expenses', []):
-                records.append((e.get('itemName', ''), e.get('amount', 0), e.get('purpose', ''), hist.date))
+        for report_date, expenses in (
+            DailyReport.objects
+            .filter(branch_id=branch_id, date__gte=cutoff)
+            .values_list('date', 'expenses')
+        ):
+            for e in expenses or []:
+                records.append((
+                    e.get('itemName', ''),
+                    e.get('amount', 0),
+                    e.get('purpose', ''),
+                    e.get('category', ''),
+                    e.get('taxRate', ''),
+                    report_date,
+                ))
 
         by_item = {}
-        for item_name, amount, purpose, rec_date in records:
+        for item_name, amount, purpose, category, tax_rate, rec_date in records:
             if not item_name or (keyword and keyword not in item_name):
                 continue
-            by_item.setdefault(item_name, []).append((amount, purpose, rec_date))
+            by_item.setdefault(item_name, []).append((amount, purpose, category, tax_rate, rec_date))
 
-        today = timezone.localdate()
         results = []
         for item_name, entries in by_item.items():
-            entries.sort(key=lambda e: e[2], reverse=True)
-            latest_amount, latest_purpose, latest_date = entries[0]
+            entries.sort(key=lambda e: e[4], reverse=True)
+            latest_amount, latest_purpose, latest_category, latest_tax_rate, latest_date = entries[0]
             days_since_latest = (today - latest_date).days
             score = len(entries) * 20 + max(0, 60 - days_since_latest)
             results.append({
                 'itemName': item_name,
                 'lastAmount': latest_amount,
                 'lastPurpose': latest_purpose,
+                'lastCategory': latest_category,
+                'lastTaxRate': latest_tax_rate,
                 'useCount': len(entries),
                 '_score': score,
             })
@@ -136,6 +203,11 @@ class ReportUnlockView(APIView):
             raise ValidationError({'password': ['incorrect-password']})
 
         cache.delete(fail_key)
+        log_audit(
+            organization=org, actor=request.user, action='report.unlock',
+            target_type='organization', target_id=org.id,
+            summary='Unlocked past daily report editing session',
+        )
         return Response({
             'token': issue_unlock_token(request.user),
             'expires_in_seconds': UNLOCK_TOKEN_TTL_SECONDS,

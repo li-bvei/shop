@@ -23,7 +23,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import { fetchCashRegisterDefaults, type CashRegisterDefaults } from '@/api/cashRegisterDefaults'
-import { fetchOrganization } from '@/api/accounts'
+import { fetchOrganization, type OrganizationInfo } from '@/api/accounts'
 import { verifyReportUnlockPassword } from '@/api/reportLock'
 import { ApiError, apiErrorText } from '@/api/http'
 import DailyReportForm, {
@@ -45,7 +45,8 @@ import {
 import type ExcelJS from 'exceljs'
 import { downloadCustomExcel } from '@/utils/excelExport'
 import {
-  renderOffscreenToPdf, el, styleReportRoot, buildReportHeader, reportSectionTitle, reportAmountCell, REPORT_PDF_TEXT,
+  ECO_THEME_A, renderOffscreenToPdf, el, styleReportRoot, buildReportHeader, reportSectionTitle,
+  reportAmountCell, buildApprovalStampBar, type DocumentIssuerMeta,
 } from '@/utils/pdfExport'
 import {
   saveDraft, getDraft, clearDraft, listDrafts, isNetworkFailure, type DailyReportDraft,
@@ -55,10 +56,11 @@ const { t, locale } = useI18n()
 const route = useRoute()
 const auth = useAuthStore()
 const branchStore = useBranchStore()
-const isAdmin = computed(() => auth.role === 'admin')
+const canSelectBranch = computed(() => auth.role === 'admin' || auth.role === 'accountant')
 
 const staffList = ref<StaffMember[]>([])
 const paymentMethods = ref<PaymentMethodDef[]>([])
+const orgInfo = ref<OrganizationInfo | null>(null)
 const cashRegisterExpectedTotal = ref(CASH_REGISTER_EXPECTED_TOTAL)
 const branchId = ref(auth.branchId ?? '')
 
@@ -240,15 +242,22 @@ function buildCashRegisterRow(
 ) {
   const breakdown = cashRegisterDenominationBreakdown(denomination, counts, cashRegisterFloat)
   const tr = document.createElement('tr')
-  const cellStyle = { padding: '3px 5px', borderBottom: '1px solid #ccc' }
-  tr.appendChild(el('td', { ...cellStyle, fontWeight: '700' }, formatAccountingCurrency(denomination)))
-  const qtyCell = el('td', { ...cellStyle, textAlign: 'center' })
+  const cellStyle: Partial<CSSStyleDeclaration> = {
+    padding: '4px 6px',
+    borderBottom: `1px solid ${ECO_THEME_A.hairline}`,
+    color: ECO_THEME_A.ink,
+    backgroundColor: '#FFFFFF',
+  }
+  tr.appendChild(el('td', { ...cellStyle, fontWeight: '700', whiteSpace: 'nowrap' }, formatAccountingCurrency(denomination)))
+  const qtyCell = el('td', { ...cellStyle, textAlign: 'center', whiteSpace: 'nowrap' })
   qtyCell.appendChild(el('div', { fontWeight: '700' }, formatAccountingNumber(breakdown.totalQuantity)))
   if (breakdown.floatQuantity) {
-    qtyCell.appendChild(el('div', { fontSize: '10px', color: '#444', fontWeight: '400' }, `(${breakdown.rawQuantity}+${breakdown.floatQuantity})`))
+    qtyCell.appendChild(el('div', { fontSize: '9.5px', color: ECO_THEME_A.muted }, `(${breakdown.rawQuantity}+${breakdown.floatQuantity})`))
   }
   tr.appendChild(qtyCell)
-  tr.appendChild(el('td', { ...cellStyle, textAlign: 'right', fontWeight: '700', fontVariantNumeric: 'tabular-nums' }, formatAccountingCurrency(breakdown.subtotal)))
+  tr.appendChild(el('td', {
+    ...cellStyle, textAlign: 'right', fontWeight: '700', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
+  }, formatAccountingCurrency(breakdown.subtotal)))
   return tr
 }
 
@@ -257,9 +266,20 @@ function buildCashRegisterTable(
   counts: DailyReportFormData['cashRegisterCounts'],
   cashRegisterFloat: DailyReportFormData['cashRegisterFloat'],
 ) {
-  const table = el('table', { width: '100%', borderCollapse: 'collapse', fontSize: '12px' })
+  const table = el('table', {
+    width: '100%', borderCollapse: 'collapse', fontSize: '11.5px', backgroundColor: '#FFFFFF',
+  })
   const headRow = document.createElement('tr')
-  const headStyle = { padding: '3px 5px', borderBottom: '1.5px solid #333', fontWeight: '800' }
+  const headStyle: Partial<CSSStyleDeclaration> = {
+    padding: '5px 6px',
+    borderTop: `1px solid ${ECO_THEME_A.border}`,
+    borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+    backgroundColor: '#FFFFFF',
+    fontWeight: '800',
+    fontSize: '11px',
+    color: ECO_THEME_A.ink,
+    whiteSpace: 'nowrap',
+  }
   headRow.appendChild(el('th', { ...headStyle, textAlign: 'left' }, t('dailyReport.cashRegisterDenomination')))
   headRow.appendChild(el('th', { ...headStyle, textAlign: 'center' }, t('dailyReport.cashRegisterQuantity')))
   headRow.appendChild(el('th', { ...headStyle, textAlign: 'right' }, t('dailyReport.cashRegisterSubtotal')))
@@ -290,175 +310,234 @@ function buildDailyReportPdf(
   previousDay: PreviousCashDay | null,
 ) {
   const derived = computeDerived(reportForm, freshMethods)
+  const branchObj = branchStore.list.find((b) => b.id === branchId.value)
+  const showMorningSplit = branchObj?.enableMorningSplit ?? true
+  const showCashRegister = branchObj?.enableCashRegisterCount ?? true
+  const showTaxInvoice = auth.hasFeature('tax')
+  const showReportNote = branchObj?.enableReportNote ?? true
 
   styleReportRoot(root)
 
-  // 1. Header: date / branch / "日报" / person in charge -----------------
-  const headerLeft = el('div', {})
-  headerLeft.appendChild(el('div', { fontSize: REPORT_PDF_TEXT.title.fontSize, fontWeight: REPORT_PDF_TEXT.title.fontWeight }, `${branchName}　${reportDateWithWeekday(reportDate.value)}`))
-  headerLeft.appendChild(el(
-    'div', { fontSize: '13px', fontWeight: '700', marginTop: '4px' },
-    `${t('dailyReport.personInCharge')}：${staffName(reportForm.personInCharge)}`,
-  ))
-  root.appendChild(buildReportHeader(headerLeft, t('dailyReport.pdfSuffix')))
+  // 1. Eco-Print Theme A Header — branch title on left, non-wrapping full date+weekday on right!
+  const issuer: DocumentIssuerMeta = {
+    orgName: orgInfo.value ? (locale.value === 'ja' ? orgInfo.value.nameJa : orgInfo.value.nameZh) : '',
+    branchName,
+    postalCode: orgInfo.value?.postalCode,
+    address: orgInfo.value?.address,
+    phone: orgInfo.value?.phone,
+    invoiceNumber: showTaxInvoice ? orgInfo.value?.invoiceNumber : undefined,
+    representative: staffName(reportForm.personInCharge) || orgInfo.value?.representative || '—',
+    printedAt: todayJst(),
+    englishSubtitle: 'DAILY SALES REPORT',
+    periodText: reportDateWithWeekday(reportDate.value),
+  }
+  root.appendChild(buildReportHeader(`${branchName}　${t('dailyReport.pdfSuffix')}`, t('dailyReport.pdfSuffix'), issuer))
 
-  // 2. Core numbers: 营业额（总）／客数（总）／组数, the reason anyone opens
-  // this report — largest, boldest numbers on the page. -------------------
-  const heroRow = el('div', { display: 'flex', gap: '10px', marginBottom: '14px' })
-  const heroItems: [string, string][] = [
-    [t('dailyReport.totalRevenue'), formatAccountingCurrency(reportForm.totalRevenue ?? 0)],
-    [t('dailyReport.totalCustomers'), formatAccountingNumber(reportForm.totalCustomers ?? 0)],
-    [t('dailyReport.groupCount'), formatAccountingNumber(reportForm.groupCount ?? 0)],
+  // 2. Core KPI Cards (Pure-white Eco-Print rounded cards; Revenue highlighted with Teal border)
+  const totalRev = reportForm.totalRevenue ?? 0
+  const totalCust = reportForm.totalCustomers ?? 0
+  const avgSpendVal = totalCust > 0 ? Math.round(totalRev / totalCust) : 0
+  const heroRow = el('div', { display: 'grid', gridTemplateColumns: '1.3fr 0.9fr 0.9fr 1fr', gap: '10px', marginBottom: '12px' })
+  const heroItems: { label: string; value: string; accent?: boolean }[] = [
+    { label: t('dailyReport.totalRevenue'), value: formatAccountingCurrency(totalRev), accent: true },
+    { label: t('dailyReport.totalCustomers'), value: formatAccountingNumber(totalCust) },
+    { label: t('dailyReport.groupCount'), value: formatAccountingNumber(reportForm.groupCount ?? 0) },
+    { label: t('dashboard.avgSpend'), value: formatAccountingCurrency(avgSpendVal) },
   ]
-  for (const [label, value] of heroItems) {
-    const box = el('div', { flex: '1', border: '1.5px solid #999', borderRadius: '4px', padding: '10px 12px' })
-    box.appendChild(el('div', { fontSize: '11px', fontWeight: '700', marginBottom: '4px' }, label))
-    box.appendChild(el('div', { fontSize: '24px', fontWeight: '800' }, value))
+  for (const item of heroItems) {
+    const box = el('div', {
+      border: item.accent ? `1.5px solid ${ECO_THEME_A.accent}` : `1px solid ${ECO_THEME_A.border}`,
+      borderRadius: '8px',
+      padding: '10px 12px',
+      backgroundColor: '#FFFFFF',
+    })
+    box.appendChild(el('div', { fontSize: '10.5px', fontWeight: '700', color: ECO_THEME_A.muted, marginBottom: '4px', whiteSpace: 'nowrap' }, item.label))
+    box.appendChild(el('div', {
+      fontSize: item.accent ? '22px' : '18px',
+      fontWeight: '800',
+      color: item.accent ? ECO_THEME_A.accent : ECO_THEME_A.ink,
+      fontVariantNumeric: 'tabular-nums',
+      whiteSpace: 'nowrap',
+    }, item.value))
     heroRow.appendChild(box)
   }
   root.appendChild(heroRow)
 
-  // 3. AM/PM split — afternoon values come from computeDerived, the same
-  // function the on-screen form and Excel export both already use. ------
-  const splitGrid = el('div', { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px', marginBottom: '16px' })
-  const splitItems: [string, string][] = [
-    [t('dailyReport.morningRevenue'), formatAccountingCurrency(reportForm.morningRevenue ?? 0)],
-    [t('dailyReport.morningCustomers'), formatAccountingNumber(reportForm.morningCustomers ?? 0)],
-    [t('dailyReport.morningGroupCount'), formatAccountingNumber(reportForm.morningGroupCount ?? 0)],
-    [t('dailyReport.afternoonRevenueAuto'), formatAccountingCurrency(derived.afternoonRevenue)],
-    [t('dailyReport.afternoonCustomersAuto'), formatAccountingNumber(derived.afternoonCustomers)],
-    [t('dailyReport.afternoonGroupCountAuto'), formatAccountingNumber(derived.afternoonGroupCount)],
-  ]
-  for (const [label, value] of splitItems) {
-    const box = el('div', { border: '1px solid #bbb', borderRadius: '4px', padding: '6px 8px' })
-    box.appendChild(el('div', { fontSize: '10px', fontWeight: '700', marginBottom: '2px' }, label))
-    box.appendChild(el('div', { fontSize: '15px', fontWeight: '800' }, value))
-    splitGrid.appendChild(box)
+  // 3. AM/PM split (only if enabled on this branch)
+  if (showMorningSplit) {
+    const splitGrid = el('div', { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px', marginBottom: '14px' })
+    const splitItems: [string, string][] = [
+      [t('dailyReport.morningRevenue'), formatAccountingCurrency(reportForm.morningRevenue ?? 0)],
+      [t('dailyReport.morningCustomers'), formatAccountingNumber(reportForm.morningCustomers ?? 0)],
+      [t('dailyReport.morningGroupCount'), formatAccountingNumber(reportForm.morningGroupCount ?? 0)],
+      [t('dailyReport.afternoonRevenueAuto'), formatAccountingCurrency(derived.afternoonRevenue)],
+      [t('dailyReport.afternoonCustomersAuto'), formatAccountingNumber(derived.afternoonCustomers)],
+      [t('dailyReport.afternoonGroupCountAuto'), formatAccountingNumber(derived.afternoonGroupCount)],
+    ]
+    for (const [label, value] of splitItems) {
+      const box = el('div', {
+        border: `1px solid ${ECO_THEME_A.hairline}`, borderRadius: '6px', padding: '6px 10px', backgroundColor: '#FFFFFF',
+      })
+      box.appendChild(el('div', { fontSize: '10px', fontWeight: '600', color: ECO_THEME_A.muted, marginBottom: '2px', whiteSpace: 'nowrap' }, label))
+      box.appendChild(el('div', { fontSize: '13.5px', fontWeight: '800', color: ECO_THEME_A.ink, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }, value))
+      splitGrid.appendChild(box)
+    }
+    root.appendChild(splitGrid)
   }
-  root.appendChild(splitGrid)
 
-  // 4. Payment methods — cash always shown (derived.cashAmount, the same
-  // auto-calculated value shown on screen); a non-cash method with ¥0 is
-  // hidden, but one with a nonzero historical amount stays even if it was
-  // since deactivated/deleted (freshMethods already includes those rows —
-  // see paymentmethods app's soft-delete). Order follows sortOrder as
-  // already returned by fetchPaymentMethods. -----------------------------
-  const pmSection = el('div', { marginBottom: '16px' })
+  // 4. Payment methods
+  const pmSection = el('div', { marginBottom: '14px' })
   pmSection.appendChild(reportSectionTitle(t('dailyReport.paymentMethodsTitle')))
-  const pmTable = el('table', { width: '100%', borderCollapse: 'collapse', fontSize: '13px' })
+  const pmTable = el('table', { width: '100%', borderCollapse: 'collapse', fontSize: '12px', backgroundColor: '#FFFFFF' })
   for (const method of freshMethods) {
     const amount = paymentMethodAmount(method, derived)
     if (!method.protected && !amount) continue
     const row = document.createElement('tr')
-    row.appendChild(el('td', { padding: '5px 4px', borderBottom: '1px solid #ccc', fontWeight: '700' }, paymentMethodLabel(method)))
+    row.appendChild(el('td', {
+      padding: '5px 8px', borderBottom: `1px solid ${ECO_THEME_A.hairline}`, fontWeight: '600', color: ECO_THEME_A.ink,
+    }, paymentMethodLabel(method)))
     row.appendChild(reportAmountCell(formatAccountingCurrency(amount), { bold: true }))
     pmTable.appendChild(row)
   }
   pmSection.appendChild(pmTable)
   root.appendChild(pmSection)
 
-  // 5. Cash register — 9 denominations split into two side-by-side tables
-  // to keep this section's height down; totals use the same
-  // computeCashRegisterTotal the screen and Excel export use, and the
-  // fixed/expected amount is the branch's current setting, never a
-  // hardcoded default. ---------------------------------------------------
-  const crSection = el('div', { marginBottom: '16px' })
-  crSection.appendChild(reportSectionTitle(t('dailyReport.cashRegisterTitle')))
-  const crGrid = el('div', { display: 'flex', gap: '18px', marginBottom: '8px' })
-  crGrid.appendChild(buildCashRegisterTable(
-    CASH_REGISTER_DENOMINATIONS.slice(0, 5), reportForm.cashRegisterCounts, reportForm.cashRegisterFloat,
-  ))
-  crGrid.appendChild(buildCashRegisterTable(
-    CASH_REGISTER_DENOMINATIONS.slice(5), reportForm.cashRegisterCounts, reportForm.cashRegisterFloat,
-  ))
-  crSection.appendChild(crGrid)
-
-  const actualTotal = computeCashRegisterTotal(reportForm.cashRegisterCounts, reportForm.cashRegisterFloat)
-  const expectedTotal = freshCashDefaults.expectedTotal
-  const diff = actualTotal - expectedTotal
-  // Same wording/thresholds as the on-screen cashRegister.status, not a
-  // separately invented phrasing — over/short/match all read unambiguously
-  // without needing a raw +/- number.
-  const diffText = diff === 0
-    ? t('dailyReport.cashRegisterMatch')
-    : diff > 0
-      ? t('dailyReport.cashRegisterOver', { amount: formatCurrency(diff) })
-      : t('dailyReport.cashRegisterShort', { amount: formatCurrency(Math.abs(diff)) })
-
-  const crSummary = el('div', { display: 'flex', justifyContent: 'space-between', fontSize: '13px', fontWeight: '700' })
-  crSummary.appendChild(el('div', {}, `${t('dailyReport.cashRegisterExpected')}：${formatAccountingCurrency(expectedTotal)}`))
-  crSummary.appendChild(el('div', {}, `${t('dailyReport.cashRegisterActual')}：${formatAccountingCurrency(actualTotal)}`))
-  crSummary.appendChild(el('div', {}, `${t('dailyReport.cashRegisterDifference')}：${diffText}`))
-  crSection.appendChild(crSummary)
-
-  // A shortage/surplus is cumulative: yesterday's mismatch remains in the
-  // drawer and therefore appears again in today's actual total even when
-  // nothing new went wrong today. Split the current difference into the
-  // previous day's carried amount and today's change so the report doesn't
-  // incorrectly attribute the whole cumulative shortage to today's shift.
-  const carryoverBox = el('div', {
-    marginTop: '8px', padding: '7px 10px', border: '1px solid #999', borderRadius: '4px',
-    background: '#f7f7f7', fontSize: '12px', fontWeight: '700',
-  })
-  if (previousDay) {
-    const { previousDifference, todayDifference } = computeCashCarryover(diff, expectedTotal, previousDay)
-    const reconciliation = el('div', { display: 'flex', justifyContent: 'space-between', gap: '16px' })
-    reconciliation.appendChild(el(
-      'div', {},
-      `${t('dailyReport.cashRegisterPreviousCarryover')}（${formatDateKanji(previousDay.date)}）：${formatSignedCurrency(previousDifference)}`,
+  // 5. Cash register (only if enabled on this branch)
+  if (showCashRegister) {
+    const crSection = el('div', { marginBottom: '14px' })
+    crSection.appendChild(reportSectionTitle(t('dailyReport.cashRegisterTitle')))
+    const crGrid = el('div', { display: 'flex', gap: '16px', marginBottom: '8px' })
+    crGrid.appendChild(buildCashRegisterTable(
+      CASH_REGISTER_DENOMINATIONS.slice(0, 5), reportForm.cashRegisterCounts, reportForm.cashRegisterFloat,
     ))
-    reconciliation.appendChild(el(
-      'div', { fontWeight: '800' },
-      `${t('dailyReport.cashRegisterTodayDifference')}：${formatSignedCurrency(todayDifference)}`,
+    crGrid.appendChild(buildCashRegisterTable(
+      CASH_REGISTER_DENOMINATIONS.slice(5), reportForm.cashRegisterCounts, reportForm.cashRegisterFloat,
     ))
-    carryoverBox.appendChild(reconciliation)
-  } else {
-    carryoverBox.appendChild(el('div', { color: '#444', fontWeight: '600' }, t('dailyReport.cashRegisterPreviousDayUnavailable')))
+    crSection.appendChild(crGrid)
+
+    const actualTotal = computeCashRegisterTotal(reportForm.cashRegisterCounts, reportForm.cashRegisterFloat)
+    const expectedTotal = freshCashDefaults.expectedTotal
+    const diff = actualTotal - expectedTotal
+    const diffText = diff === 0
+      ? t('dailyReport.cashRegisterMatch')
+      : diff > 0
+        ? t('dailyReport.cashRegisterOver', { amount: formatCurrency(diff) })
+        : t('dailyReport.cashRegisterShort', { amount: formatCurrency(Math.abs(diff)) })
+
+    const crSummary = el('div', {
+      display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: '700',
+      color: ECO_THEME_A.ink, paddingTop: '4px',
+    })
+    crSummary.appendChild(el('div', { whiteSpace: 'nowrap' }, `${t('dailyReport.cashRegisterExpected')}：${formatAccountingCurrency(expectedTotal)}`))
+    crSummary.appendChild(el('div', { whiteSpace: 'nowrap' }, `${t('dailyReport.cashRegisterActual')}：${formatAccountingCurrency(actualTotal)}`))
+    crSummary.appendChild(el('div', { whiteSpace: 'nowrap', color: diff === 0 ? ECO_THEME_A.accent : ECO_THEME_A.danger }, `${t('dailyReport.cashRegisterDifference')}：${diffText}`))
+    crSection.appendChild(crSummary)
+
+    const carryoverBox = el('div', {
+      marginTop: '6px', padding: '7px 12px', border: `1px solid ${ECO_THEME_A.border}`, borderRadius: '6px',
+      backgroundColor: '#FFFFFF', fontSize: '11.5px', fontWeight: '600', color: ECO_THEME_A.ink,
+    })
+    if (previousDay) {
+      const { previousDifference, todayDifference } = computeCashCarryover(diff, expectedTotal, previousDay)
+      const reconciliation = el('div', { display: 'flex', justifyContent: 'space-between', gap: '16px' })
+      reconciliation.appendChild(el(
+        'div', { whiteSpace: 'nowrap', color: ECO_THEME_A.muted },
+        `${t('dailyReport.cashRegisterPreviousCarryover')}（${formatDateKanji(previousDay.date)}）：${formatSignedCurrency(previousDifference)}`,
+      ))
+      reconciliation.appendChild(el(
+        'div', { fontWeight: '800', whiteSpace: 'nowrap' },
+        `${t('dailyReport.cashRegisterTodayDifference')}：${formatSignedCurrency(todayDifference)}`,
+      ))
+      carryoverBox.appendChild(reconciliation)
+    } else {
+      carryoverBox.appendChild(el('div', { color: ECO_THEME_A.muted }, t('dailyReport.cashRegisterPreviousDayUnavailable')))
+    }
+    crSection.appendChild(carryoverBox)
+    root.appendChild(crSection)
   }
-  crSection.appendChild(carryoverBox)
-  root.appendChild(crSection)
 
-  // 6. Expenses — a row with nothing in it at all is a still-blank
-  // placeholder, not a real entry, and doesn't print. Long item names or
-  // purposes wrap within their own cell instead of forcing the table wider
-  // than the page. ---------------------------------------------------------
-  const expenseSection = el('div', { marginBottom: '16px' })
+  // 6. Expenses — Eco-Print Theme A
+  const expenseSection = el('div', { marginBottom: '14px' })
   const expenseHeader = el('div', {
-    display: 'flex', justifyContent: 'space-between', fontSize: '14px', fontWeight: '800',
-    marginBottom: '6px', borderBottom: '1px solid #999', paddingBottom: '3px',
+    display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
+    fontSize: '13.5px', fontWeight: '800', marginBottom: '8px',
+    borderLeft: `3px solid ${ECO_THEME_A.accent}`, paddingLeft: '9px', color: ECO_THEME_A.ink,
   })
   expenseHeader.appendChild(el('span', {}, t('dailyReport.expenseTitle')))
-  expenseHeader.appendChild(el('span', {}, `${t('dailyReport.expenseTotal')}：${formatCurrency(derived.expenseTotal)}`))
+  expenseHeader.appendChild(el('span', { color: ECO_THEME_A.accent, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }, `${t('dailyReport.expenseTotal')}：${formatCurrency(derived.expenseTotal)}`))
   expenseSection.appendChild(expenseHeader)
 
   const nonEmptyExpenses = reportForm.expenses.filter((row) => row.itemName.trim() || row.amount || row.purpose.trim())
   if (nonEmptyExpenses.length) {
-    const expTable = el('table', { width: '100%', borderCollapse: 'collapse', fontSize: '13px', tableLayout: 'fixed' })
-    const colgroup = document.createElement('colgroup')
-    colgroup.appendChild(el('col', { width: '32%' }))
-    colgroup.appendChild(el('col', { width: '18%' }))
-    colgroup.appendChild(el('col', { width: '50%' }))
-    expTable.appendChild(colgroup)
+    const expTable = el('table', { width: '100%', borderCollapse: 'collapse', fontSize: '11.5px', tableLayout: 'fixed', backgroundColor: '#FFFFFF' })
+    const headRow = document.createElement('tr')
+    const expCols: [string, string, 'left' | 'right' | 'center'][] = showTaxInvoice
+      ? [
+        [t('dailyReport.expenseItemCol'), '26%', 'left'],
+        [t('accounting.categoryPlaceholder'), '16%', 'left'],
+        [t('accounting.taxRate'), '11%', 'center'],
+        [t('purchasing.amountAuto'), '16%', 'right'],
+        [t('dailyReport.expensePurposeCol'), '31%', 'left'],
+      ]
+      : [
+        [t('dailyReport.expenseItemCol'), '30%', 'left'],
+        [t('accounting.categoryPlaceholder'), '18%', 'left'],
+        [t('purchasing.amountAuto'), '18%', 'right'],
+        [t('dailyReport.expensePurposeCol'), '34%', 'left'],
+      ]
+    for (const [label, width, align] of expCols) {
+      headRow.appendChild(el('th', {
+        width, padding: '6px 6px',
+        borderTop: `1px solid ${ECO_THEME_A.border}`,
+        borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+        backgroundColor: '#FFFFFF', textAlign: align, fontWeight: '800', fontSize: '11px',
+        color: ECO_THEME_A.ink, whiteSpace: 'nowrap',
+      }, label))
+    }
+    expTable.appendChild(headRow)
     for (const expense of nonEmptyExpenses) {
       const row = document.createElement('tr')
-      const wrapStyle = { padding: '5px 4px', borderBottom: '1px solid #ccc', wordBreak: 'break-word', overflowWrap: 'break-word' } as const
+      const wrapStyle: Partial<CSSStyleDeclaration> = {
+        padding: '6px 6px', borderBottom: `1px solid ${ECO_THEME_A.hairline}`,
+        wordBreak: 'break-word', color: ECO_THEME_A.ink, backgroundColor: '#FFFFFF',
+      }
+      const catLabel = expense.category ? t(`accounting.categories.${expense.category}`) : '—'
+      const taxLabel = expense.taxRate ? t(`accounting.taxRates.${expense.taxRate}`) : '—'
       row.appendChild(el('td', { ...wrapStyle, fontWeight: '700' }, expense.itemName))
-      row.appendChild(el('td', { ...wrapStyle, textAlign: 'right', fontWeight: '700', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, formatAccountingCurrency(expense.amount ?? 0)))
-      row.appendChild(el('td', { ...wrapStyle, fontWeight: '400' }, expense.purpose))
+      row.appendChild(el('td', { ...wrapStyle, color: ECO_THEME_A.muted }, catLabel))
+      if (showTaxInvoice) {
+        row.appendChild(el('td', { ...wrapStyle, textAlign: 'center', fontWeight: '600', whiteSpace: 'nowrap', color: ECO_THEME_A.muted }, taxLabel))
+      }
+      row.appendChild(el('td', { ...wrapStyle, textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, formatAccountingCurrency(expense.amount ?? 0)))
+      row.appendChild(el('td', { ...wrapStyle, color: ECO_THEME_A.muted }, expense.purpose))
       expTable.appendChild(row)
     }
     expenseSection.appendChild(expTable)
   }
   root.appendChild(expenseSection)
 
-  // 7. Cash remaining — bottom line, boxed and bold. ----------------------
+  // 6b. Daily report note
+  if (showReportNote && reportForm.note?.trim()) {
+    const noteSection = el('div', { marginBottom: '14px' })
+    noteSection.appendChild(reportSectionTitle(t('dailyReport.noteTitle')))
+    noteSection.appendChild(el('div', {
+      border: `1px solid ${ECO_THEME_A.border}`, borderRadius: '8px', padding: '8px 12px',
+      fontSize: '12px', lineHeight: '1.55', whiteSpace: 'pre-wrap', color: ECO_THEME_A.ink, backgroundColor: '#FFFFFF',
+    }, reportForm.note.trim()))
+    root.appendChild(noteSection)
+  }
+
+  // 7. Cash remaining — Eco-Print Teal-bordered pure white card + approval seals
   const remainingBox = el('div', {
-    border: '2px solid #333', borderRadius: '4px', padding: '10px 14px',
-    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+    border: `2px solid ${ECO_THEME_A.accent}`, borderRadius: '10px', padding: '11px 16px',
+    backgroundColor: '#FFFFFF', display: 'flex', justifyContent: 'space-between', alignItems: 'center',
   })
-  remainingBox.appendChild(el('div', { fontSize: '15px', fontWeight: '800' }, t('dailyReport.cashRemaining')))
-  remainingBox.appendChild(el('div', { fontSize: '24px', fontWeight: '800', fontVariantNumeric: 'tabular-nums' }, formatAccountingCurrency(derived.cashRemaining)))
+  remainingBox.appendChild(el('div', { fontSize: '14px', fontWeight: '800', color: ECO_THEME_A.ink }, t('dailyReport.cashRemaining')))
+  remainingBox.appendChild(el('div', {
+    fontSize: '23px', fontWeight: '800', color: ECO_THEME_A.accent, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+  }, formatAccountingCurrency(derived.cashRemaining)))
   root.appendChild(remainingBox)
+  root.appendChild(buildApprovalStampBar(['承認', '確認', '担当']))
 }
 
 /** True when a float record actually holds a recorded value — a report
@@ -669,6 +748,7 @@ async function fillReport(seq: number) {
   reportForm.paymentAmounts = { ...source.paymentAmounts }
   reportForm.expenses = source.expenses.map((e) => ({ ...e }))
   reportForm.cashRegisterCounts = { ...source.cashRegisterCounts }
+  reportForm.note = source.note ?? ''
   // The float belongs to the report. A saved report (or a draft that has
   // one) keeps its own; a day nobody has saved yet starts from the previous
   // report's float, falling back to the branch's old default only when there
@@ -693,7 +773,7 @@ async function fillReport(seq: number) {
 
 onMounted(async () => {
   await branchStore.ensureLoaded()
-  if (!isAdmin.value) {
+  if (!canSelectBranch.value) {
     branchId.value = auth.branchId ?? branchId.value
   } else if (typeof route.query.branch === 'string' && route.query.branch) {
     branchId.value = route.query.branch
@@ -705,7 +785,10 @@ onMounted(async () => {
     reportDate.value = route.query.date
   }
   await loadReport()
-  fetchOrganization().then((org) => { reportLockEnabled.value = org.reportUnlockPasswordSet }).catch(() => {})
+  fetchOrganization().then((org) => {
+    orgInfo.value = org
+    reportLockEnabled.value = org.reportUnlockPasswordSet
+  }).catch(() => {})
   refreshPendingDrafts()
   // Best-effort: try once at page load (in case connectivity came back while
   // the tab was closed) and again whenever the browser reports the network
@@ -1090,7 +1173,7 @@ async function handleDownload() {
       <div class="form-header">
         <div class="form-header-controls">
           <el-date-picker v-model="reportDate" type="date" size="default" :clearable="false" value-format="YYYY-MM-DD" />
-          <el-select v-if="isAdmin" v-model="branchId" size="default" style="width: 140px" @change="rememberBranch">
+          <el-select v-if="canSelectBranch" v-model="branchId" size="default" style="width: 140px" @change="rememberBranch">
             <el-option v-for="b in branchStore.list" :key="b.id" :value="b.id" :label="branchDisplayName(b, locale)" />
           </el-select>
           <span v-else class="branch-badge">{{ branchLabel(branchId) }}</span>
@@ -1130,20 +1213,26 @@ async function handleDownload() {
       <DailyReportMobileForm
         v-if="isMobile && branchId"
         v-model:data="reportForm" :branch-id="branchId" :previous-day="previousCashDay"
-        :readonly="mainFormLocked" :saving="submitting" :loading="loadingReport" allow-cash-register-default-edits
+        :readonly="mainFormLocked || auth.isReadOnly" :saving="submitting" :loading="loadingReport" allow-cash-register-default-edits
         @save="handleSubmit" @history="openHistory"
       />
       <div v-else>
         <DailyReportForm
           v-if="branchId"
           v-model:data="reportForm" :branch-id="branchId" :previous-day="previousCashDay"
-          :readonly="mainFormLocked" allow-cash-register-default-edits
+          :readonly="mainFormLocked || auth.isReadOnly" allow-cash-register-default-edits
         />
       </div>
 
       <div v-if="!isMobile" class="submit-row no-print">
         <el-button :icon="Clock" @click="openHistory">{{ t('dailyReport.viewHistory') }}</el-button>
-        <el-button type="primary" :loading="submitting" :disabled="mainFormLocked || loadingReport" @click="handleSubmit">
+        <el-button
+          v-if="!auth.isReadOnly"
+          type="primary"
+          :loading="submitting"
+          :disabled="mainFormLocked || loadingReport"
+          @click="handleSubmit"
+        >
           {{ t('dailyReport.submit') }}
         </el-button>
       </div>

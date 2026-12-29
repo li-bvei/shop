@@ -120,11 +120,11 @@ export function acceptLanguageHeader(): string {
 
 // Concurrent 401s during a burst of requests should trigger exactly one
 // refresh call, not one per request — everyone awaits the same promise.
-let refreshPromise: Promise<boolean> | null = null
+let refreshPromise: Promise<{ ok: boolean; demoReset: boolean }> | null = null
 
-async function tryRefresh(): Promise<boolean> {
+async function tryRefresh(): Promise<{ ok: boolean; demoReset: boolean }> {
   const refresh = getRefreshToken()
-  if (!refresh) return false
+  if (!refresh) return { ok: false, demoReset: false }
   if (!refreshPromise) {
     refreshPromise = fetch(`${API_BASE}/token/refresh/`, {
       method: 'POST',
@@ -132,12 +132,16 @@ async function tryRefresh(): Promise<boolean> {
       body: JSON.stringify({ refresh }),
     })
       .then(async (res) => {
-        if (!res.ok) return false
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}))
+          const demoReset = body?.detail === 'demo-session-expired' || body?.code === 'demo_session_expired'
+          return { ok: false, demoReset }
+        }
         const data = await res.json()
         storeRefreshedTokens(data.access, data.refresh)
-        return true
+        return { ok: true, demoReset: false }
       })
-      .catch(() => false)
+      .catch(() => ({ ok: false, demoReset: false }))
       .finally(() => {
         refreshPromise = null
       })
@@ -157,11 +161,17 @@ async function request<T>(path: string, options: RequestInit = {}, allowRetry = 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers })
 
   if (res.status === 401 && allowRetry) {
+    const errBody = await res.clone().json().catch(() => ({})) as { detail?: unknown; code?: unknown }
+    const initialDemoReset = errBody?.detail === 'demo-session-expired' || errBody?.code === 'demo_session_expired'
     const hadSession = !!getRefreshToken()
     const refreshed = await tryRefresh()
-    if (refreshed) return request<T>(path, options, false)
+    if (refreshed.ok) return request<T>(path, options, false)
     clearTokens()
-    if (hadSession) window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT))
+    if (hadSession) {
+      window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT, {
+        detail: { demoReset: initialDemoReset || refreshed.demoReset },
+      }))
+    }
   }
 
   if (!res.ok) {

@@ -5,8 +5,13 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox, type AutocompleteInstance } from 'element-plus'
 import {
-  Edit, Delete, Close, MoreFilled, TrendCharts, Refresh, CircleCheckFilled, MagicStick,
+  Edit, Delete, Close, MoreFilled, TrendCharts, Refresh, CircleCheckFilled, MagicStick, Download,
 } from '@element-plus/icons-vue'
+import { fetchOrganization } from '@/api/accounts'
+import {
+  ECO_THEME_A, buildApprovalStampBar, buildReportContinuationHeader, buildReportHeader,
+  el, estimateUnshrunkHeightPx, renderOffscreenPagesToPdf, type DocumentIssuerMeta,
+} from '@/utils/pdfExport'
 import { fetchSuppliers, type Supplier } from '@/api/suppliers'
 import {
   fetchPurchases,
@@ -20,12 +25,14 @@ import {
   bulkReplacePurchases,
   type PurchaseItemSuggestion,
   type PurchaseRecord,
+  type PurchaseRecordType,
   type PriceHistoryEntry,
   type SupplierPriceComparisonEntry,
   type BulkReplacePreviewRow,
   type BulkReplaceMatch,
   type BulkReplaceWith,
 } from '@/api/purchasing'
+import { TAX_RATES, type TaxRate } from '@/utils/accounting'
 import { useAuthStore } from '@/stores/auth'
 import { useBranchStore } from '@/stores/branches'
 import { formatCurrency, branchDisplayName, todayJst, currentMonthJst, formatMonthKanji } from '@/utils/format'
@@ -40,6 +47,8 @@ const auth = useAuthStore()
 const branchStore = useBranchStore()
 
 const isAdmin = computed(() => auth.role === 'admin')
+const canSelectBranch = computed(() => auth.role === 'admin' || auth.role === 'accountant')
+const showTax = computed(() => auth.hasFeature('tax'))
 
 const suppliers = ref<Supplier[]>([])
 const purchases = ref<PurchaseRecord[]>([])
@@ -60,6 +69,8 @@ const row = reactive({
   date: todayJst(),
   branchId: auth.branchId ?? '',
   supplierId: '',
+  recordType: 'purchase' as PurchaseRecordType,
+  taxRate: '' as TaxRate,
   itemName: '',
   quantity: 1,
   unitPrice: 0,
@@ -78,7 +89,7 @@ const amountPreview = computed(() => purchaseAmountPreview(row))
 
 const filters = reactive({
   month: currentMonthJst() as string | null,
-  branchId: isAdmin.value ? '' : (auth.branchId ?? ''),
+  branchId: canSelectBranch.value ? '' : (auth.branchId ?? ''),
   supplierId: '',
   itemName: '',
   priceChange: '' as '' | 'up' | 'down',
@@ -218,6 +229,7 @@ function resetRow() {
   // Date, branch and supplier stay put — a single delivery usually adds
   // several lines for the same branch/supplier, so re-picking them every
   // row would defeat the point of a spreadsheet-style entry.
+  row.recordType = 'purchase'
   row.itemName = ''
   row.quantity = 1
   row.unitPrice = 0
@@ -251,6 +263,8 @@ function startEdit(record: PurchaseRecord) {
   row.date = record.date
   row.branchId = record.branchId
   row.supplierId = record.supplierId
+  row.recordType = record.recordType
+  row.taxRate = record.taxRate
   row.itemName = record.itemName
   row.quantity = record.quantity
   row.unitPrice = record.unitPrice
@@ -275,6 +289,10 @@ async function querySuggestions(queryString: string, cb: (results: SuggestionOpt
 }
 
 watch(() => row.supplierId, async (supplierId) => {
+  if (!editingId.value && supplierId && showTax.value) {
+    const sup = suppliers.value.find((s) => s.id === supplierId)
+    row.taxRate = (sup?.defaultTaxRate || '') as TaxRate
+  }
   knownItemNames.value = supplierId
     ? new Set((await fetchPurchaseItemSuggestions(supplierId, '', row.branchId)).map((s) => s.itemName))
     : new Set()
@@ -524,6 +542,200 @@ async function openPriceHistory(record: PurchaseRecord) {
   })
 }
 
+const downloadingStatement = ref(false)
+
+async function handleDownloadStatementPdf() {
+  downloadingStatement.value = true
+  try {
+    const [org, firstPage] = await Promise.all([
+      fetchOrganization().catch(() => null),
+      fetchPurchases({
+        month: filters.month || undefined,
+        branchId: filters.branchId || undefined,
+        supplierId: filters.supplierId || undefined,
+        itemName: filters.itemName.trim() || undefined,
+        ordering: 'date',
+        page: 1,
+        pageSize: 500,
+      }),
+    ])
+    const rows = firstPage.results
+    const scopeBranch = filters.branchId ? branchName(filters.branchId) : t('purchasing.allBranches')
+    const scopeSupplier = filters.supplierId ? supplierName(filters.supplierId) : t('purchasing.allSuppliers')
+    const periodText = filters.month ? formatMonthKanji(filters.month) : t('purchasing.allPeriods')
+    const titleText = `${periodText} ${t('purchasing.statementTitle')}（${scopeSupplier}）`
+    const docType = t('purchasing.statementDocType')
+    const issuer: DocumentIssuerMeta = {
+      orgName: org ? (locale.value === 'ja' ? org.nameJa : org.nameZh) : '',
+      branchName: scopeBranch,
+      postalCode: org?.postalCode,
+      address: org?.address,
+      phone: org?.phone,
+      invoiceNumber: showTax.value ? org?.invoiceNumber : undefined,
+      representative: org?.representative || auth.displayName || auth.account,
+      printedAt: todayJst(),
+      englishSubtitle: 'PURCHASING STATEMENT',
+      periodText,
+    }
+    const widthPx = 794
+    const threshold = estimateUnshrunkHeightPx(widthPx)
+    const grandTotal = rows.reduce((s, r) => s + r.amount, 0)
+    const total10 = rows.filter((r) => r.taxRate === '10').reduce((s, r) => s + r.amount, 0)
+    const total8 = rows.filter((r) => r.taxRate === '8').reduce((s, r) => s + r.amount, 0)
+    const taxOn = showTax.value
+
+    const buildSummaryCards = () => {
+      const strip = el('div', {
+        display: 'grid',
+        gridTemplateColumns: taxOn ? '1.15fr 1.25fr 0.75fr' : '1.3fr 1fr',
+        gap: '10px',
+        marginBottom: '14px',
+      })
+      const makeCard = (label: string, val: string, sub: string, accent = false) => {
+        const card = el('div', {
+          border: accent ? `1.5px solid ${ECO_THEME_A.accent}` : `1px solid ${ECO_THEME_A.border}`,
+          borderRadius: '8px', padding: '9px 12px', backgroundColor: '#FFFFFF',
+        })
+        card.appendChild(el('div', { fontSize: '10px', fontWeight: '700', color: ECO_THEME_A.muted, marginBottom: '3px', whiteSpace: 'nowrap' }, label))
+        card.appendChild(el('div', {
+          fontSize: '18px', fontWeight: '800', color: accent ? ECO_THEME_A.accent : ECO_THEME_A.ink,
+          fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+        }, val))
+        if (sub) card.appendChild(el('div', { fontSize: '10px', color: ECO_THEME_A.muted, marginTop: '2px', whiteSpace: 'nowrap' }, sub))
+        return card
+      }
+      strip.appendChild(makeCard(t('suppliers.totalRow'), formatCurrency(grandTotal), '', true))
+      if (taxOn) {
+        strip.appendChild(makeCard('10% / 8% 内訳', `10%: ${formatCurrency(total10)}`, `8%軽減: ${formatCurrency(total8)}`))
+      }
+      strip.appendChild(makeCard(t('purchasing.itemName'), `${rows.length} 件`, scopeSupplier))
+      return strip
+    }
+
+    const buildShell = () => {
+      const table = el('table', {
+        width: '100%', borderCollapse: 'collapse', fontSize: '11px',
+        tableLayout: 'fixed', backgroundColor: '#FFFFFF',
+      })
+      const cols: [string, string, 'left' | 'right' | 'center'][] = taxOn
+        ? [
+          [t('purchasing.date'), '13%', 'left'],
+          [t('purchasing.supplier'), '20%', 'left'],
+          [t('purchasing.itemName'), '27%', 'left'],
+          [t('accounting.taxRate'), '8%', 'center'],
+          [t('purchasing.quantity'), '8%', 'right'],
+          [t('purchasing.unitPrice'), '11%', 'right'],
+          [t('purchasing.amountAuto'), '13%', 'right'],
+        ]
+        : [
+          [t('purchasing.date'), '14%', 'left'],
+          [t('purchasing.supplier'), '22%', 'left'],
+          [t('purchasing.itemName'), '31%', 'left'],
+          [t('purchasing.quantity'), '8%', 'right'],
+          [t('purchasing.unitPrice'), '12%', 'right'],
+          [t('purchasing.amountAuto'), '13%', 'right'],
+        ]
+      const thead = document.createElement('thead')
+      const hr = document.createElement('tr')
+      for (const [label, width, align] of cols) {
+        hr.appendChild(el('th', {
+          width, textAlign: align, padding: '6px 6px',
+          borderTop: `1px solid ${ECO_THEME_A.border}`,
+          borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+          backgroundColor: '#FFFFFF', fontWeight: '800', color: ECO_THEME_A.ink, whiteSpace: 'nowrap',
+        }, label))
+      }
+      thead.appendChild(hr)
+      table.appendChild(thead)
+      const tbody = document.createElement('tbody')
+      table.appendChild(tbody)
+      return { table, tbody }
+    }
+
+    await renderOffscreenPagesToPdf(`purchasing-${filters.month || 'all'}`, widthPx, (addPage) => {
+      const continuationLabels: HTMLElement[] = []
+      let page = addPage()
+      let pageCount = 1
+      page.appendChild(buildReportHeader(titleText, docType, issuer))
+      page.appendChild(buildSummaryCards())
+      let { table, tbody } = buildShell()
+      page.appendChild(table)
+
+      const startNext = () => {
+        page = addPage()
+        pageCount += 1
+        const hdr = buildReportContinuationHeader(titleText, docType)
+        continuationLabels.push(hdr.children[1] as HTMLElement)
+        page.appendChild(hdr)
+        ;({ table, tbody } = buildShell())
+        page.appendChild(table)
+      }
+
+      const cellStyle: Partial<CSSStyleDeclaration> = {
+        padding: '6px 6px', borderBottom: `1px solid ${ECO_THEME_A.hairline}`,
+        color: ECO_THEME_A.ink, wordBreak: 'break-word', backgroundColor: '#FFFFFF',
+      }
+      rows.forEach((r) => {
+        const tr = document.createElement('tr')
+        const nameTxt = r.recordType === 'return' ? `【${t('purchasing.typeReturn')}】${r.itemName}` : r.itemName
+        tr.appendChild(el('td', { ...cellStyle, whiteSpace: 'nowrap', color: ECO_THEME_A.muted }, r.date))
+        tr.appendChild(el('td', cellStyle, supplierName(r.supplierId)))
+        tr.appendChild(el('td', { ...cellStyle, fontWeight: '600' }, nameTxt))
+        if (taxOn) {
+          tr.appendChild(el('td', {
+            ...cellStyle, textAlign: 'center', whiteSpace: 'nowrap',
+            color: r.taxRate === '8' ? ECO_THEME_A.accent : ECO_THEME_A.muted, fontWeight: '700',
+          }, r.taxRate ? `${r.taxRate}%` : '—'))
+        }
+        tr.appendChild(el('td', { ...cellStyle, textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, String(r.quantity)))
+        tr.appendChild(el('td', { ...cellStyle, textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, formatCurrency(r.unitPrice)))
+        tr.appendChild(el('td', { ...cellStyle, textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }, formatCurrency(r.amount)))
+        tbody.appendChild(tr)
+        if (page.scrollHeight > threshold && tbody.children.length > 1) {
+          tbody.removeChild(tr)
+          startNext()
+          tbody.appendChild(tr)
+        }
+      })
+
+      const totalRow = document.createElement('tr')
+      const lbl = el('td', {
+        padding: '8px 8px',
+        borderTop: `2px solid ${ECO_THEME_A.accent}`,
+        borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+        fontWeight: '800', color: ECO_THEME_A.ink, backgroundColor: '#FFFFFF',
+      }, `${t('suppliers.totalRow')}（${rows.length}件）`)
+      lbl.colSpan = taxOn ? 6 : 5
+      totalRow.appendChild(lbl)
+      totalRow.appendChild(el('td', {
+        padding: '8px 8px',
+        borderTop: `2px solid ${ECO_THEME_A.accent}`,
+        borderBottom: `2px solid ${ECO_THEME_A.accent}`,
+        textAlign: 'right', fontWeight: '800', fontSize: '13px', color: ECO_THEME_A.accent,
+        whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', backgroundColor: '#FFFFFF',
+      }, formatCurrency(grandTotal)))
+      tbody.appendChild(totalRow)
+
+      const approval = buildApprovalStampBar(['承認', '確認', '担当'])
+      page.appendChild(approval)
+      if (page.scrollHeight > threshold) {
+        // Keep totalRow + approval stamp bar (and last data row if available) together so the stamp bar never orphans alone.
+        page.removeChild(approval)
+        tbody.removeChild(totalRow)
+        const carryRow = tbody.children.length > 1 ? tbody.lastElementChild : null
+        if (carryRow) tbody.removeChild(carryRow)
+        startNext()
+        if (carryRow) tbody.appendChild(carryRow)
+        tbody.appendChild(totalRow)
+        page.appendChild(approval)
+      }
+      continuationLabels.forEach((l, i) => { l.textContent = `${docType}　${i + 2}/${pageCount}` })
+    }, { colorCrisp: true })
+  } finally {
+    downloadingStatement.value = false
+  }
+}
+
 </script>
 
 <template>
@@ -540,7 +752,7 @@ async function openPriceHistory(record: PurchaseRecord) {
         </span>
       </div>
 
-      <div v-if="!isAdmin" class="entry-table">
+      <div v-if="!isAdmin && !auth.isReadOnly" class="entry-table">
         <div class="entry-head">
           <span class="c-date">{{ t('purchasing.date') }}</span>
           <span class="c-supplier">{{ t('purchasing.supplier') }}</span>
@@ -599,8 +811,22 @@ async function openPriceHistory(record: PurchaseRecord) {
             :placeholder="t('purchasing.note')" @keydown.enter="handleRowEnter"
           />
         </div>
-        <div class="entry-hint">
-          {{ t('purchasing.enterHint') }}
+        <div class="entry-hint" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <el-radio-group v-model="row.recordType" size="small">
+              <el-radio-button value="purchase">{{ t('purchasing.typePurchase') }}</el-radio-button>
+              <el-radio-button value="return">{{ t('purchasing.typeReturn') }}</el-radio-button>
+            </el-radio-group>
+            <el-select v-if="showTax" v-model="row.taxRate" clearable :placeholder="t('accounting.taxRateOptional')" size="small" style="width: 120px">
+              <el-option
+                v-for="rate in TAX_RATES"
+                :key="rate"
+                :value="rate"
+                :label="t(`accounting.taxRates.${rate}`)"
+              />
+            </el-select>
+            <span>{{ t('purchasing.enterHint') }}</span>
+          </div>
           <transition name="saved-pulse">
             <span v-if="savedPulse" class="saved-pulse-badge">
               <el-icon><CircleCheckFilled /></el-icon>{{ t('purchasing.savedPulse') }}
@@ -619,7 +845,7 @@ async function openPriceHistory(record: PurchaseRecord) {
           class="f-month"
           @change="applyFilters"
         />
-        <el-select v-if="isAdmin" v-model="filters.branchId" clearable :placeholder="t('purchasing.allBranches')" class="f-branch" @change="applyFilters">
+        <el-select v-if="canSelectBranch" v-model="filters.branchId" clearable :placeholder="t('purchasing.allBranches')" class="f-branch" @change="applyFilters">
           <el-option v-for="b in branchStore.list" :key="b.id" :value="b.id" :label="branchDisplayName(b, locale)" />
         </el-select>
         <el-select v-model="filters.supplierId" clearable :placeholder="t('purchasing.allSuppliers')" class="f-supplier" @change="applyFilters">
@@ -651,7 +877,10 @@ async function openPriceHistory(record: PurchaseRecord) {
           <el-option value="unit_price" :label="t('purchasing.sortPriceAsc')" />
         </el-select>
         <el-button :icon="Refresh" @click="resetFilters">{{ t('common.reset') }}</el-button>
-        <el-button v-if="!isAdmin" :icon="Edit" @click="openBulkReplace">{{ t('purchasing.bulkReplace') }}</el-button>
+        <el-button :icon="Download" :loading="downloadingStatement" @click="handleDownloadStatementPdf">
+          {{ t('purchasing.statementPdfBtn') }}
+        </el-button>
+        <el-button v-if="!isAdmin && !auth.isReadOnly" :icon="Edit" @click="openBulkReplace">{{ t('purchasing.bulkReplace') }}</el-button>
       </div>
 
       <el-table :data="purchases" v-loading="loading" :empty-text="t(isAdmin ? 'purchasing.emptyAdmin' : 'purchasing.empty')" class="purchase-table">
@@ -662,9 +891,15 @@ async function openPriceHistory(record: PurchaseRecord) {
         <el-table-column :label="t('purchasing.supplier')" min-width="140">
           <template #default="{ row: r }">{{ supplierName(r.supplierId) }}</template>
         </el-table-column>
-        <el-table-column :label="t('purchasing.itemName')" min-width="160">
+        <el-table-column :label="t('purchasing.itemName')" min-width="180">
           <template #default="{ row: r }">
             <span class="item-name-link" @click="openPriceHistory(r)">{{ r.itemName }}</span>
+            <el-tag v-if="r.recordType === 'return'" size="small" type="danger" style="margin-left: 6px">
+              {{ t('purchasing.typeReturn') }}
+            </el-tag>
+            <el-tag v-if="showTax && r.taxRate" size="small" type="info" effect="plain" style="margin-left: 4px">
+              {{ t(`accounting.taxRates.${r.taxRate}`) }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="quantity" :label="t('purchasing.quantity')" width="90" align="right" />

@@ -35,6 +35,7 @@ const form = reactive({
   employmentType: 'regular_monthly' as StaffMember['employmentType'],
   hireDate: null as string | null,
   leaveDate: null as string | null,
+  weeklyHoursLimit: null as number | null,
   note: '',
   // null until typed: an empty 時給 must stay empty (and be asked for),
   // never become a silently-saved ¥1 or ¥0.
@@ -88,6 +89,7 @@ function resetForm() {
   form.employmentType = 'regular_monthly'
   form.hireDate = null
   form.leaveDate = null
+  form.weeklyHoursLimit = null
   form.note = ''
   form.wageHourlyRate = null
   form.wageTransportationAmount = 0
@@ -112,6 +114,7 @@ function openEdit(row: StaffMember) {
   form.employmentType = row.employmentType
   form.hireDate = row.hireDate
   form.leaveDate = row.leaveDate
+  form.weeklyHoursLimit = row.weeklyHoursLimit
   form.note = row.note
   form.wageHourlyRate = row.wageSetting?.hourlyRate ?? null
   form.wageTransportationAmount = row.wageSetting?.transportationAmount ?? 0
@@ -141,7 +144,7 @@ async function handleSubmit() {
       const payload: Omit<StaffMember, 'id'> = {
         name: form.name, branchId: form.branchId, role: form.role, workArea: form.workArea,
         phone: form.phone, status: form.status, employmentType: form.employmentType,
-        hireDate: form.hireDate, leaveDate: form.leaveDate, note: form.note,
+        hireDate: form.hireDate, leaveDate: form.leaveDate, weeklyHoursLimit: form.weeklyHoursLimit, note: form.note,
         wageSetting: form.employmentType === 'regular_monthly' ? null : {
           hourlyRate: form.wageHourlyRate ?? 0,
           transportationAmount: form.wageTransportationAmount ?? 0,
@@ -339,6 +342,17 @@ async function submitTransfer(force = false) {
         </el-form-item>
         <el-form-item :label="t('staff.leaveDate')">
           <el-date-picker v-model="form.leaveDate" type="date" value-format="YYYY-MM-DD" style="width: 100%" clearable />
+        </el-form-item>
+        <el-form-item :label="t('staff.weeklyHoursLimit')">
+          <el-input-number
+            v-model="form.weeklyHoursLimit"
+            :min="1"
+            :max="60"
+            :precision="1"
+            :step="1"
+            :placeholder="t('staff.weeklyHoursLimitPlaceholder')"
+            style="width: 100%"
+          />
         </el-form-item>
         <el-form-item :label="t('staff.note')">
           <el-input v-model="form.note" type="textarea" :rows="2" />

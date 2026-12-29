@@ -1,8 +1,26 @@
 import { defineStore } from 'pinia'
-import { http, setTokens, clearTokens, getAccessToken, ApiError } from '@/api/http'
+import { API_BASE, http, setTokens, clearTokens, getAccessToken, ApiError } from '@/api/http'
 import { usePreferenceStore } from './preference'
 
-export type UserRole = 'admin' | 'branch' | 'staff'
+function notifyDemoLeave(explicit: boolean) {
+  const token = getAccessToken()
+  if (!token) return
+  try {
+    void fetch(`${API_BASE}/public/demo-leave/`, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ explicit }),
+    })
+  } catch {
+    // best-effort beacon on logout / pagehide
+  }
+}
+
+export type UserRole = 'admin' | 'branch' | 'staff' | 'accountant'
 
 interface MeResponse {
   account: string
@@ -16,6 +34,11 @@ interface MeResponse {
   staffMemberId: string | null
   isSuperuser: boolean
   enabledFeatures: string[]
+  entitledFeatures?: string[]
+  hiddenFeatures?: string[]
+  subscriptionStatus?: string
+  plan?: string
+  expiresAt?: string | null
   isDemo: boolean
 }
 
@@ -32,16 +55,18 @@ export const useAuthStore = defineStore('auth', {
     branchNameJa: null as string | null,
     staffMemberId: null as string | null,
     isSuperuser: false,
-    // True only inside the sales-demo tenant. Drives the standing
-    // "sample data" banner, so a demo session can never be mistaken for
-    // the viewer's own books.
     isDemo: false,
-    // Module keys this account's Organization is entitled to. Empty until
-    // loadMe() runs; the router gate and sidebar read it.
     enabledFeatures: [] as string[],
+    entitledFeatures: [] as string[],
+    hiddenFeatures: [] as string[],
+    subscriptionStatus: 'active',
+    plan: 'starter',
+    expiresAt: null as string | null,
   }),
   getters: {
     hasFeature: (state) => (feature: string) => state.enabledFeatures.includes(feature),
+    isAccountant: (state) => state.role === 'accountant',
+    isReadOnly: (state) => state.role === 'accountant' || state.subscriptionStatus === 'readonly_expired',
   },
   actions: {
     async login(account: string, password: string) {
@@ -61,6 +86,8 @@ export const useAuthStore = defineStore('auth', {
         // suspended tenant, a server error or no network each get their own
         // message, so nobody retypes a correct password over and over.
         if (err instanceof ApiError && err.messages().includes('organization-suspended')) throw new Error('organization-suspended')
+        if (err instanceof ApiError && err.messages().includes('registration-pending')) throw new Error('registration-pending')
+        if (err instanceof ApiError && err.messages().includes('registration-rejected')) throw new Error('registration-rejected')
         if (err instanceof ApiError && (err.status === 400 || err.status === 401)) throw new Error('invalid-credentials')
         if (err instanceof ApiError) throw new Error('server-error')
         throw new Error('network-error')
@@ -69,6 +96,22 @@ export const useAuthStore = defineStore('auth', {
       // The boot-time preference.init() in main.ts already ran with no
       // token and settled on defaults — re-run it now that one exists so
       // this account's actual saved locale/theme take effect immediately.
+      await usePreferenceStore().init()
+    },
+    async loginDemo(role: 'admin' | 'branch' | 'staff' | 'accountant' = 'admin') {
+      const res = await fetch(`${API_BASE}/public/demo-login/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role }),
+      })
+      if (!res.ok) {
+        if (res.status === 404) throw new Error('demo-not-available')
+        if (res.status === 429) throw new Error('too-many-attempts')
+        throw new Error('server-error')
+      }
+      const { access, refresh } = (await res.json()) as { access: string; refresh: string }
+      setTokens(access, refresh)
+      await this.loadMe()
       await usePreferenceStore().init()
     },
     async loadMe() {
@@ -86,6 +129,11 @@ export const useAuthStore = defineStore('auth', {
       this.isSuperuser = me.isSuperuser ?? false
       this.isDemo = me.isDemo ?? false
       this.enabledFeatures = me.enabledFeatures ?? []
+      this.entitledFeatures = me.entitledFeatures ?? me.enabledFeatures ?? []
+      this.hiddenFeatures = me.hiddenFeatures ?? []
+      this.subscriptionStatus = me.subscriptionStatus ?? 'active'
+      this.plan = me.plan ?? 'starter'
+      this.expiresAt = me.expiresAt ?? null
     },
     /** Called once at app boot — restores the session from a stored token
      * (survives a page reload) instead of forcing a fresh login every time. */
@@ -97,7 +145,13 @@ export const useAuthStore = defineStore('auth', {
         if (err instanceof ApiError) clearTokens()
       }
     },
-    logout() {
+    leaveDemoOnPagehide() {
+      if (this.isDemo) notifyDemoLeave(false)
+    },
+    logout(options?: { notifyServer?: boolean }) {
+      if (this.isDemo && options?.notifyServer !== false) {
+        notifyDemoLeave(true)
+      }
       clearTokens()
       this.isLoggedIn = false
       this.account = ''
@@ -112,6 +166,11 @@ export const useAuthStore = defineStore('auth', {
       this.isSuperuser = false
       this.isDemo = false
       this.enabledFeatures = []
+      this.entitledFeatures = []
+      this.hiddenFeatures = []
+      this.subscriptionStatus = 'active'
+      this.plan = 'starter'
+      this.expiresAt = null
     },
   },
 })

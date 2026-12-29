@@ -58,6 +58,7 @@ INSTALLED_APPS = [
     'inventory',
     'lottery',
     'promotions',
+    'billing',
 ]
 
 MIDDLEWARE = [
@@ -177,6 +178,7 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
         'common.permissions.DenyStaffRole',
+        'common.permissions.EnforceReadOnlyRolesAndSubscription',
     ),
     'DEFAULT_FILTER_BACKENDS': (
         'django_filters.rest_framework.DjangoFilterBackend',
@@ -202,6 +204,9 @@ REST_FRAMEWORK = {
         # The passcode of /lottery — see lottery/access.py.
         'lottery_passcode_ip': '20/hour',
         'lottery_passcode_total': '60/hour',
+        # Public store self-registration — see organizations/throttling.py.
+        'registration_ip': '10/hour',
+        'registration_total': '100/hour',
     },
 }
 

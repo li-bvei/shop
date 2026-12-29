@@ -19,10 +19,12 @@ from common.features import org_visible_feature_enabled
 from dailyreports.models import CashRegisterDefaults, DailyReport
 from inventory.models import Stock
 from paymentmethods.models import PaymentMethodDef
-from purchasing.models import (
-    PurchaseRecord, Supplier, SupplierMonthlyPayableOverride,
+from purchasing.models import PurchaseRecord, Supplier
+from purchasing.services import (
+    compute_prior_purchase_deltas,
+    resolve_supplier_payment_statuses,
+    supplier_payable_split,
 )
-from purchasing.services import compute_prior_purchase_deltas, resolve_supplier_payment_statuses
 from staff.models import StaffMember
 
 from .accounting_export import build_accounting_csv
@@ -123,12 +125,15 @@ def build_monthly_checklist(*, branch_ids, year: int, month: int, include_tax: b
 
     # 5. Unpaid suppliers this month (single per-branch source of truth)
     org_id = Branch.objects.filter(id__in=branch_ids).values_list('organization_id', flat=True).first()
-    pay_map = resolve_supplier_payment_statuses(org_id, month_start, branch_ids, supplier_ids=supplier_totals.keys()) if org_id else {}
-    paid_ids = {sid for sid, st in pay_map.items() if st.get('paid')}
+    unpaid_by_supplier = {
+        sid: amounts['unpaid']
+        for sid, amounts in (supplier_payable_split(org_id, month_start, branch_ids) if org_id else {}).items()
+        if amounts['unpaid'] > 0
+    }
+    supplier_names = dict(Supplier.objects.filter(id__in=unpaid_by_supplier).values_list('id', 'name'))
     unpaid_suppliers = [
-        {'supplierId': sid, 'supplierName': supplier_objs[sid].name, 'amount': str(amt)}
-        for sid, amt in supplier_totals.items()
-        if amt > 0 and sid not in paid_ids
+        {'supplierId': sid, 'supplierName': supplier_names.get(sid, ''), 'amount': str(amt)}
+        for sid, amt in unpaid_by_supplier.items()
     ]
 
     closings = list(
@@ -215,22 +220,7 @@ def build_accountant_pack_zip(*, organization, branch_ids, year: int, month: int
                 pnl_rows.append(['メモ', c.branch.name_ja or c.branch.name_zh, c.status, c.accountant_note])
 
     # 3. Suppliers Payables + Invoice Numbers CSV
-    purchases_by_sup = defaultdict(Decimal)
-    for row in (
-        PurchaseRecord.objects
-        .filter(branch_id__in=branch_ids, date__gte=month_start, date__lte=month_end)
-        .values('supplier_id')
-        .annotate(total=Sum('amount'))
-    ):
-        purchases_by_sup[row['supplier_id']] = _d(row['total'])
-
-    overrides = {}
-    if len(branch_ids) == 1:
-        overrides = dict(
-            SupplierMonthlyPayableOverride.objects.filter(
-                supplier__organization=organization, branch_id=branch_ids[0], month=month_start,
-            ).values_list('supplier_id', 'amount')
-        )
+    payable_split = supplier_payable_split(organization.id, month_start, branch_ids)
     payments = resolve_supplier_payment_statuses(organization.id, month_start, branch_ids)
 
     if include_tax:
@@ -238,19 +228,26 @@ def build_accountant_pack_zip(*, organization, branch_ids, year: int, month: int
     else:
         sup_rows = [['仕入先名', '当月未払金(円)', '支払状況', '支払日', '振込先銀行', '支店', '口座種別', '口座番号', '名義カナ']]
     for sup in Supplier.objects.filter(organization=organization).order_by('name'):
-        payable = overrides.get(sup.id, purchases_by_sup.get(sup.id, Decimal('0')))
+        amounts = payable_split.get(sup.id) or {'paid': Decimal('0'), 'unpaid': Decimal('0')}
+        payable = amounts['paid'] + amounts['unpaid']
         if payable == 0 and sup.id not in payments:
             continue
         pay = payments.get(sup.id)
         pay_paid = bool(pay and pay.get('paid'))
         pay_date = pay.get('paid_date') if pay else None
+        if pay_paid:
+            pay_label = '支払済'
+        elif amounts['paid'] and amounts['unpaid']:
+            pay_label = f"一部支払済（残{int(amounts['unpaid'])}円）"
+        else:
+            pay_label = '未払'
         if include_tax:
             sup_rows.append([
                 sup.name,
                 sup.invoice_number,
                 f'{sup.default_tax_rate}%' if sup.default_tax_rate else '',
                 str(int(payable)),
-                '支払済' if pay_paid else '未払',
+                pay_label,
                 pay_date.isoformat() if pay_date else '',
                 sup.bank_name,
                 sup.branch_name,
@@ -262,7 +259,7 @@ def build_accountant_pack_zip(*, organization, branch_ids, year: int, month: int
             sup_rows.append([
                 sup.name,
                 str(int(payable)),
-                '支払済' if pay_paid else '未払',
+                pay_label,
                 pay_date.isoformat() if pay_date else '',
                 sup.bank_name,
                 sup.branch_name,
@@ -393,16 +390,11 @@ def build_dashboard_radar(*, organization, branch_ids):
     ]
 
     # 2. Unpaid suppliers this month (single per-branch source of truth)
-    pur_by_sup = {
-        row['supplier_id']: _d(row['total'])
-        for row in PurchaseRecord.objects.filter(
-            branch_id__in=branch_ids, date__gte=month_start, date__lte=today,
-        ).values('supplier_id').annotate(total=Sum('amount'))
-        if _d(row['total']) > 0
+    unpaid_items = {
+        sid: amounts['unpaid']
+        for sid, amounts in supplier_payable_split(organization.id, month_start, branch_ids).items()
+        if amounts['unpaid'] > 0
     }
-    pay_map = resolve_supplier_payment_statuses(organization.id, month_start, branch_ids, supplier_ids=pur_by_sup.keys())
-    paid_ids = {sid for sid, st in pay_map.items() if st.get('paid')}
-    unpaid_items = {sid: amt for sid, amt in pur_by_sup.items() if sid not in paid_ids}
 
     # 3. Price spikes (>=15% up vs prior purchase) this month
     recent_purchases = list(

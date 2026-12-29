@@ -84,6 +84,14 @@ function payableFor(supplier: Supplier) {
   return supplier.payableOverride ?? supplier.monthlyPayable
 }
 
+/** Payment is recorded per branch, so in the all-branches view a supplier can
+ * be settled by some branches and still owed by others. */
+function paidAmountFor(supplier: Supplier) {
+  if (supplier.paymentStatus.paid) return payableFor(supplier)
+  if (!showBranchBreakdown.value) return 0
+  return supplier.branchPayables.reduce((sum, bp) => sum + (bp.paid ? bp.amount : 0), 0)
+}
+
 function isManual(supplier: Supplier) {
   return supplier.payableOverride !== null
 }
@@ -167,7 +175,7 @@ async function handleDownload() {
     issuer.periodText = selectedMonth.value
 
     const grandTotal = rows.reduce((sum, s) => sum + payableFor(s), 0)
-    const paidTotal = rows.filter((s) => s.paymentStatus.paid).reduce((sum, s) => sum + payableFor(s), 0)
+    const paidTotal = rows.reduce((sum, s) => sum + paidAmountFor(s), 0)
     const unpaidTotal = grandTotal - paidTotal
 
     const buildSummaryCards = () => {
@@ -500,6 +508,31 @@ async function handleDownloadZenginkyo() {
   }
 }
 
+// `${supplierId}:${branchId}` of the branch row being saved, so a double tap
+// can't mark it paid and straight back to unpaid.
+const savingBranchPayment = ref('')
+
+async function handleToggleBranchPaid(row: Supplier, branch: Supplier['branchPayables'][number]) {
+  if (savingBranchPayment.value) return
+  savingBranchPayment.value = `${row.id}:${branch.branchId}`
+  const nextPaid = !branch.paid
+  try {
+    await setSupplierPaymentStatus(
+      row.id,
+      { paid: nextPaid, paidDate: nextPaid ? todayJst() : null },
+      selectedMonth.value,
+      branch.branchId,
+    )
+    const label = nextPaid ? t('suppliers.markedPaid') : t('suppliers.markedUnpaid')
+    ElMessage.success(`${storeBranchLabel(branch.branchId)}：${label}`)
+    await refreshSilently()
+  } catch (error) {
+    ElMessage.error(apiErrorText(error, 'common.saveFailed'))
+  } finally {
+    savingBranchPayment.value = ''
+  }
+}
+
 async function handleTogglePaid(row: Supplier) {
   const nextPaid = !row.paymentStatus.paid
   try {
@@ -552,23 +585,36 @@ async function handleTogglePaid(row: Supplier) {
             </div>
           </template>
         </el-table-column>
-        <el-table-column v-if="showBranchBreakdown" :label="t('suppliers.branchBreakdown')" min-width="170">
+        <el-table-column v-if="showBranchBreakdown" :label="t('suppliers.branchBreakdown')" min-width="215">
           <template #default="{ row }">
             <div v-if="row.branchPayables.length" class="branch-payable-list">
               <div v-for="bp in row.branchPayables" :key="bp.branchId" class="branch-payable-row">
-                <span>{{ storeBranchLabel(bp.branchId) }}</span>
-                <span>{{ formatCurrency(bp.amount) }}</span>
+                <span class="branch-payable-name">{{ storeBranchLabel(bp.branchId) }}</span>
+                <span class="branch-payable-amount">{{ formatCurrency(bp.amount) }}</span>
+                <el-button
+                  class="branch-paid-btn"
+                  size="small"
+                  round
+                  :type="bp.paid ? 'success' : 'info'"
+                  :plain="!bp.paid"
+                  :disabled="auth.isReadOnly"
+                  :loading="savingBranchPayment === `${row.id}:${bp.branchId}`"
+                  :aria-label="`${storeBranchLabel(bp.branchId)} ${bp.paid ? t('suppliers.paid') : t('suppliers.unpaid')}`"
+                  @click="handleToggleBranchPaid(row, bp)"
+                >
+                  {{ bp.paid ? t('suppliers.paid') : t('suppliers.unpaid') }}
+                </el-button>
               </div>
             </div>
             <span v-else>—</span>
           </template>
         </el-table-column>
-        <el-table-column prop="contact" :label="t('suppliers.contact')" width="110" />
-        <el-table-column prop="phone" :label="t('suppliers.phone')" width="130" />
-        <el-table-column :label="t('suppliers.bankAccount')" min-width="200" show-overflow-tooltip>
+        <el-table-column prop="contact" :label="t('suppliers.contact')" width="100" />
+        <el-table-column prop="phone" :label="t('suppliers.phone')" width="122" />
+        <el-table-column :label="t('suppliers.bankAccount')" min-width="120" show-overflow-tooltip>
           <template #default="{ row }">{{ bankSummary(row) }}</template>
         </el-table-column>
-        <el-table-column :label="t('suppliers.monthlyPayable')" width="180">
+        <el-table-column :label="t('suppliers.monthlyPayable')" :width="showBranchBreakdown ? 135 : 180">
           <template #default="{ row }">
             <div class="payable-cell">
               <span class="payable-amount">{{ formatCurrency(payableFor(row)) }}</span>
@@ -601,6 +647,9 @@ async function handleTogglePaid(row: Supplier) {
             </el-button>
             <div v-if="row.paymentStatus.paid && row.paymentStatus.paidDate" style="font-size: 11px; color: var(--text-tertiary); margin-top: 2px">
               {{ row.paymentStatus.paidDate }}
+            </div>
+            <div v-else-if="paidAmountFor(row) > 0" class="partly-paid">
+              {{ t('suppliers.remaining', { amount: formatCurrency(payableFor(row) - paidAmountFor(row)) }) }}
             </div>
           </template>
         </el-table-column>
@@ -652,12 +701,29 @@ async function handleTogglePaid(row: Supplier) {
               {{ row.paymentStatus.paid ? t('suppliers.paid') : t('suppliers.unpaid') }}
             </el-button>
           </div>
+          <div v-if="!row.paymentStatus.paid && paidAmountFor(row) > 0" class="supplier-card-row">
+            <span>{{ t('suppliers.unpaid') }}</span>
+            <span class="partly-paid">{{ t('suppliers.remaining', { amount: formatCurrency(payableFor(row) - paidAmountFor(row)) }) }}</span>
+          </div>
           <div v-if="showBranchBreakdown" class="supplier-card-branches">
             <span class="supplier-card-branches-label">{{ t('suppliers.branchBreakdown') }}</span>
             <div v-if="row.branchPayables.length" class="branch-payable-list">
               <div v-for="bp in row.branchPayables" :key="bp.branchId" class="branch-payable-row">
-                <span>{{ storeBranchLabel(bp.branchId) }}</span>
-                <span>{{ formatCurrency(bp.amount) }}</span>
+                <span class="branch-payable-name">{{ storeBranchLabel(bp.branchId) }}</span>
+                <span class="branch-payable-amount">{{ formatCurrency(bp.amount) }}</span>
+                <el-button
+                  class="branch-paid-btn"
+                  size="small"
+                  round
+                  :type="bp.paid ? 'success' : 'info'"
+                  :plain="!bp.paid"
+                  :disabled="auth.isReadOnly"
+                  :loading="savingBranchPayment === `${row.id}:${bp.branchId}`"
+                  :aria-label="`${storeBranchLabel(bp.branchId)} ${bp.paid ? t('suppliers.paid') : t('suppliers.unpaid')}`"
+                  @click="handleToggleBranchPaid(row, bp)"
+                >
+                  {{ bp.paid ? t('suppliers.paid') : t('suppliers.unpaid') }}
+                </el-button>
               </div>
             </div>
             <span v-else>—</span>
@@ -775,6 +841,12 @@ async function handleTogglePaid(row: Supplier) {
   gap: 10px;
 }
 
+.partly-paid {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-top: 2px;
+  white-space: nowrap;
+}
 .payable-cell {
   display: flex;
   align-items: center;
@@ -831,15 +903,27 @@ async function handleTogglePaid(row: Supplier) {
 
 .branch-payable-row {
   display: flex;
-  justify-content: space-between;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   font-size: 12px;
   white-space: nowrap;
 }
 
-.branch-payable-row span:last-child {
+.branch-payable-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.branch-payable-amount {
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.branch-paid-btn {
+  min-width: 46px;
+  height: 22px;
+  padding: 0 8px;
 }
 
 .supplier-card-branches {
@@ -855,6 +939,16 @@ async function handleTogglePaid(row: Supplier) {
 
 .supplier-card-branches .branch-payable-row {
   font-size: 13px;
+}
+
+/* Phone: finger-sized, and far enough apart not to hit the wrong branch. */
+.supplier-card-branches .branch-payable-list {
+  gap: 8px;
+}
+
+.supplier-card-branches .branch-paid-btn {
+  min-width: 60px;
+  height: 34px;
 }
 
 .supplier-card-row span:last-child {

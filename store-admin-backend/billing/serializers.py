@@ -77,6 +77,9 @@ class InvoiceSerializer(serializers.ModelSerializer):
         read_only_fields = [
             'id', 'subtotal_10', 'tax_10', 'subtotal_8', 'tax_8', 'subtotal_0', 'total_amount',
             'created_at', 'updated_at',
+            # Only mark_issued / mark_paid may change these: they carry the
+            # month-lock check and the audit entry a plain PATCH would skip.
+            'status', 'paid_date',
         ]
 
     def validate(self, attrs):
@@ -113,6 +116,9 @@ class InvoiceSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         lines_data = validated_data.pop('lines', None)
+        if not validated_data.get('invoice_number'):
+            # Left blank while editing means "keep the number", not "remove it".
+            validated_data.pop('invoice_number', None)
         with transaction.atomic():
             for attr, value in validated_data.items():
                 setattr(instance, attr, value)

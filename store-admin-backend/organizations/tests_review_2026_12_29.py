@@ -7,6 +7,9 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.core.management import call_command
+from django.db.models import Value
+from django.db.models.functions import Concat
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -24,7 +27,7 @@ from organizations.models import AuditLog, DemoSession, DemoState, Organization,
 from organizations.throttling import RegistrationIpThrottle, RegistrationTotalThrottle
 from paymentmethods.models import seed_default_payment_methods
 from promotions.models import Campaign, CheckInRecord, Customer, Voucher
-from purchasing.models import PurchaseRecord, Supplier
+from purchasing.models import PurchaseRecord, Supplier, SupplierMonthlyPayment
 from scheduling.models import SchedulePeriod
 from staff.models import StaffMember
 from wages.models import WageEmployeeResult, WageMonthlyClosing
@@ -527,3 +530,174 @@ class DemoAutoResetAndPurgeTests(TestCase):
         self.assertEqual(DemoState.objects.get(key='default').last_reset_date, timezone.localdate())
         # Old idle session fails with 401 demo-session-expired
         self.assertEqual(client_a.get('/api/auth/me/').status_code, 401)
+
+
+class ReviewFollowUpTests(TestCase):
+    """Gaps found when the 2026-12-29 fixes were re-checked against real requests."""
+
+    def setUp(self):
+        cache.clear()
+        self.org = Organization.objects.create(code='rev2-org', name_zh='复核', name_ja='再確認', hidden_features=[])
+        self.b1 = Branch.objects.create(id='rev2-b1', organization=self.org, code='b1', name_zh='一店', name_ja='一号店')
+        self.b2 = Branch.objects.create(id='rev2-b2', organization=self.org, code='b2', name_zh='二店', name_ja='二号店')
+        self.admin = User.objects.create_user(
+            username='rev2-admin', password='Password1234!', organization=self.org, role=User.Role.ADMIN,
+        )
+        self.supplier = Supplier.objects.create(organization=self.org, name='大阪青果')
+        self.customer = CreditCustomer.objects.create(organization=self.org, name='関西商事')
+        self.client = _auth_client(self.admin)
+        self.today = timezone.localdate()
+        self.month = f'{self.today:%Y-%m}'
+        self.last_month = self.today.replace(day=1) - timedelta(days=1)
+
+    def _buy(self, branch, amount):
+        PurchaseRecord.objects.create(
+            branch=branch, supplier=self.supplier, date=self.today, item_name='野菜', quantity=1, unit_price=amount,
+        )
+
+    def _pay(self, paid, branch=None):
+        suffix = f'&branch={branch.id}' if branch else ''
+        res = self.client.patch(
+            f'/api/suppliers/{self.supplier.id}/payment-status/?month={self.month}{suffix}', {'paid': paid}, format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+
+    def _transfer_rows(self, extra=''):
+        res = self.client.get(f'/api/suppliers/zenginkyo/?month={self.month}&encoding=utf8{extra}')
+        return [(r.split(',')[8], r.split(',')[-1]) for r in res.content.decode('utf-8-sig').strip().splitlines()[1:]]
+
+    def test_transfer_csv_never_repeats_a_branch_that_already_paid(self):
+        self._buy(self.b1, 10000)
+        self._buy(self.b2, 8000)
+        self.assertEqual(self._transfer_rows('&unpaid_only=1'), [('18000', '未払')])
+
+        self._pay(True, self.b1)
+        self.assertEqual(self._transfer_rows('&unpaid_only=1'), [('8000', '未払')])
+        self.assertEqual(self._transfer_rows(), [('10000', '支払済'), ('8000', '未払')])
+        checklist = self.client.get(f'/api/dashboard/monthly-checklist/?month={self.month}').data
+        self.assertEqual(Decimal(checklist['unpaidSuppliersAmount']), 8000)
+        radar = self.client.get('/api/dashboard/radar/').data
+        self.assertEqual(Decimal(radar['unpaidSuppliersAmount']), 8000)
+        row = self.client.get(f'/api/suppliers/?month={self.month}').data[0]
+        self.assertFalse(row['payment_status']['paid'])
+        self.assertEqual([bp['paid'] for bp in row['branch_payables']], [True, False])
+
+        self._pay(True, self.b2)
+        self.assertEqual(self._transfer_rows('&unpaid_only=1'), [])
+
+    def test_paying_the_rest_keeps_the_date_of_a_branch_that_paid_earlier(self):
+        self._buy(self.b1, 10000)
+        self._buy(self.b2, 8000)
+        url = f'/api/suppliers/{self.supplier.id}/payment-status/?month={self.month}'
+        earlier = self.today - timedelta(days=3)
+        self.client.patch(f'{url}&branch={self.b1.id}', {'paid': True, 'paid_date': str(earlier)}, format='json')
+        self.client.patch(url, {'paid': True, 'paid_date': str(self.today)}, format='json')
+        self.assertEqual(
+            dict(SupplierMonthlyPayment.objects.filter(supplier=self.supplier, paid=True).values_list('branch_scope', 'paid_date')),
+            {self.b1.id: earlier, self.b2.id: self.today},
+        )
+        # Undoing one branch leaves the other settled.
+        self._pay(False, self.b2)
+        row = self.client.get(f'/api/suppliers/?month={self.month}').data[0]
+        self.assertFalse(row['payment_status']['paid'])
+        self.assertEqual([bp['paid'] for bp in row['branch_payables']], [True, False])
+        # Clearing the whole supplier clears every branch.
+        self._pay(True)
+        self._pay(False)
+        self.assertFalse(SupplierMonthlyPayment.objects.filter(supplier=self.supplier, paid=True).exists())
+
+    def test_unpaid_totals_use_the_manual_payable(self):
+        self._buy(self.b1, 10000)
+        self.client.patch(
+            f'/api/suppliers/{self.supplier.id}/monthly-payable/?month={self.month}&branch={self.b1.id}',
+            {'amount': 5000}, format='json',
+        )
+        checklist = self.client.get(f'/api/dashboard/monthly-checklist/?month={self.month}').data
+        self.assertEqual(Decimal(checklist['unpaidSuppliersAmount']), 5000)
+        self.assertEqual(self._transfer_rows('&unpaid_only=1'), [('5000', '未払')])
+
+    def _invoice(self, **extra):
+        res = self.client.post('/api/billing/invoices/', {
+            'branch': self.b1.id, 'customer': self.customer.id,
+            'issue_date': str(self.today), 'due_date': str(self.today + timedelta(days=30)),
+            'lines': [{'description': '宴会', 'quantity': 1, 'unit_price': 1000}], **extra,
+        }, format='json')
+        self.assertEqual(res.status_code, 201, res.content)
+        return Invoice.objects.get(id=res.data['id'])
+
+    def test_invoice_status_only_changes_through_its_own_actions(self):
+        inv = self._invoice(status='paid', paid_date=str(self.today))
+        self.assertEqual((inv.status, inv.paid_date), (Invoice.Status.DRAFT, None))
+        url = f'/api/billing/invoices/{inv.id}/'
+        self.client.patch(url, {'status': 'paid', 'paid_date': str(self.last_month)}, format='json')
+        inv.refresh_from_db()
+        self.assertEqual((inv.status, inv.paid_date), (Invoice.Status.DRAFT, None))
+
+        # Issued -> draft -> delete used to free the number for reuse.
+        self.client.post(f'{url}mark_issued/')
+        self.client.patch(url, {'status': 'draft'}, format='json')
+        self.assertEqual(self.client.delete(url).status_code, 400)
+        self.assertTrue(Invoice.objects.filter(id=inv.id).exists())
+
+        number = inv.invoice_number
+        self.assertEqual(self.client.patch(url, {'invoice_number': ''}, format='json').status_code, 200)
+        inv.refresh_from_db()
+        self.assertEqual(inv.invoice_number, number)
+
+    def test_closed_month_also_covers_invoice_branch_moves_and_recorded_payments(self):
+        MonthlyClosing.objects.create(
+            branch=self.b1, month=self.last_month.replace(day=1), status=MonthlyClosing.Status.CLOSED,
+        )
+        moved = self._invoice(branch=self.b2.id, issue_date=str(self.last_month))
+        res = self.client.patch(f'/api/billing/invoices/{moved.id}/', {'branch': self.b1.id}, format='json')
+        self.assertEqual(res.status_code, 403)
+
+        paid = self._invoice()
+        Invoice.objects.filter(id=paid.id).update(status=Invoice.Status.PAID, paid_date=self.last_month)
+        for action, body in (('mark_issued', {}), ('mark_paid', {'paid_date': str(self.today)})):
+            res = self.client.post(f'/api/billing/invoices/{paid.id}/{action}/', body, format='json')
+            self.assertEqual(res.status_code, 403, action)
+
+        # A payment received in an open month can be withdrawn, even when the
+        # invoice itself was issued in a month closed since.
+        ok = self._invoice()
+        Invoice.objects.filter(id=ok.id).update(
+            status=Invoice.Status.PAID, paid_date=self.today, issue_date=self.last_month,
+        )
+        res = self.client.post(f'/api/billing/invoices/{ok.id}/mark_issued/')
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(AuditLog.objects.filter(action='invoice.unpaid', target_id=str(ok.id)).exists())
+
+    def test_failed_or_blocked_demo_reset_still_lets_the_visitor_in(self):
+        reset_demo_tenant(months=1)
+        Organization.objects.filter(code=DEMO_ORG_CODE).update(name_zh='访客改过')
+        target = 'organizations.management.commands.seed_customer_demo.Command.seed_billing'
+        with patch(target, side_effect=RuntimeError('boom')), self.assertLogs('organizations.demo_session', 'ERROR'):
+            res = APIClient().post('/api/public/demo-login/', {'role': 'admin'}, format='json')
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(Organization.objects.filter(code=DEMO_ORG_CODE, name_zh='访客改过').exists())
+
+        DemoSession.objects.all().delete()
+        with (
+            patch('organizations.demo_session.demo_reset_lock') as lock,
+            patch('organizations.management.commands.seed_customer_demo.reset_demo_tenant') as reset,
+        ):
+            lock.return_value.__enter__.return_value = False
+            res = APIClient().post('/api/public/demo-login/', {'role': 'admin'}, format='json')
+        self.assertEqual(res.status_code, 200)
+        reset.assert_not_called()
+
+    def test_seeding_over_demo_data_from_an_older_version_does_not_double_it(self):
+        call_command('seed_customer_demo', months=1, confirm=True, stdout=io.StringIO())
+        demo = Organization.objects.get(code=DEMO_ORG_CODE)
+        suppliers = Supplier.objects.filter(organization=demo).count()
+        staff = StaffMember.objects.filter(branch__organization=demo).count()
+        # What production has today: demo rows under other names, and no DemoState.
+        Supplier.objects.filter(organization=demo).update(name=Concat(Value('旧'), 'name'))
+        StaffMember.objects.filter(branch__organization=demo).update(name=Concat(Value('旧'), 'name'))
+        DemoState.objects.all().delete()
+
+        call_command('seed_customer_demo', months=1, confirm=True, stdout=io.StringIO())
+        demo = Organization.objects.get(code=DEMO_ORG_CODE)
+        self.assertEqual(Supplier.objects.filter(organization=demo).count(), suppliers)
+        self.assertEqual(StaffMember.objects.filter(branch__organization=demo).count(), staff)

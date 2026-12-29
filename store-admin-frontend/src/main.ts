@@ -13,6 +13,7 @@ import '@/echarts'
 import App from './App.vue'
 import router from './router'
 import i18n from './i18n'
+import { ApiError } from './api/http'
 import { usePreferenceStore } from './stores/preference'
 import { useAuthStore } from './stores/auth'
 
@@ -42,6 +43,9 @@ app.component('v-chart', VChart)
 let lastUnexpectedErrorAt = 0
 function reportUnexpectedError(error: unknown) {
   console.error(error)
+  // A 401 has already sent the user to /login (session over, or the demo was
+  // restored, which says so itself); a red toast on top reads as a crash.
+  if (error instanceof ApiError && error.status === 401) return
   const now = Date.now()
   if (now - lastUnexpectedErrorAt < 4000) return // avoid toast-spamming a repeating failure
   lastUnexpectedErrorAt = now

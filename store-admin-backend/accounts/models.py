@@ -8,8 +8,12 @@ class User(AbstractUser):
         ADMIN = 'admin', 'Admin'
         BRANCH = 'branch', 'Branch'
         STAFF = 'staff', 'Staff'
+        ACCOUNTANT = 'accountant', 'Accountant (Read-Only)'
 
-    role = models.CharField(max_length=10, choices=Role.choices, default=Role.BRANCH)
+    role = models.CharField(max_length=16, choices=Role.choices, default=Role.BRANCH)
+    # Incremented on password change / admin password reset so previously
+    # issued JWT access & refresh tokens are revoked immediately.
+    token_version = models.PositiveIntegerField(default=1)
     # Every business user (admin/branch/staff) belongs to exactly one
     # Organization — required for all of them, including admin, which is
     # why this can't just be derived from `branch` (admin has none).

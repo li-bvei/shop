@@ -250,7 +250,14 @@ class Command(BaseCommand):
             self.purge()
             return
 
-        with transaction.atomic():
+        with demo_reset_lock() as acquired, transaction.atomic():
+            if not acquired:
+                raise CommandError('another demo reset is still running; try again in a moment.')
+            if not DemoState.objects.filter(last_reset_at__isnull=False).exists():
+                # Never built by this version: any demo data already here came
+                # from an older seed, whose names differ, so filling in on top
+                # of it would leave both sets side by side.
+                self._purge_in_tx()
             branches, staff = self.seed_all(months=options['months'])
             DemoState.objects.update_or_create(
                 key='default',
@@ -1033,7 +1040,9 @@ def reset_demo_tenant(*, months: int = 3, quiet: bool = True, use_lock: bool = T
         }
 
     if use_lock:
-        with demo_reset_lock():
+        with demo_reset_lock() as acquired:
+            if not acquired:
+                raise RuntimeError('another demo reset is still running')
             return _run()
     return _run()
 

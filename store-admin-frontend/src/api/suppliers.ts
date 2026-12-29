@@ -29,7 +29,7 @@ export interface Supplier {
   /** Server-computed sum of this month's purchase records for this supplier (DB-side aggregate) — used whenever payableOverride is null. */
   monthlyPayable: number
   /** Same month's payable broken down per store branch — admin only (empty for a branch account), independent of the `branchId` filter passed to fetchSuppliers, and omits branches with nothing owed. */
-  branchPayables: { branchId: string; amount: number }[]
+  branchPayables: { branchId: string; amount: number; paid: boolean }[]
   paymentStatus: SupplierPaymentStatus
 }
 
@@ -52,7 +52,7 @@ interface SupplierDto {
   note: string
   payable_override: number | null
   monthly_payable: number
-  branch_payables: { branch_id: string; amount: number }[]
+  branch_payables: { branch_id: string; amount: number; paid?: boolean }[]
   payment_status?: { paid: boolean; paid_date: string | null; note: string }
 }
 
@@ -76,7 +76,9 @@ function fromDto(dto: SupplierDto): Supplier {
     note: dto.note,
     payableOverride: dto.payable_override,
     monthlyPayable: dto.monthly_payable,
-    branchPayables: dto.branch_payables.map((row) => ({ branchId: row.branch_id, amount: row.amount })),
+    branchPayables: dto.branch_payables.map((row) => ({
+      branchId: row.branch_id, amount: Number(row.amount), paid: row.paid ?? false,
+    })),
     paymentStatus: {
       paid: dto.payment_status?.paid ?? false,
       paidDate: dto.payment_status?.paid_date ?? null,

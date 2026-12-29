@@ -1,7 +1,6 @@
 import csv
 import io
 import django_filters
-from collections import defaultdict
 from datetime import date
 from django.db import transaction
 from django.db.models import Count, Sum
@@ -29,7 +28,10 @@ from .serializers import PurchaseRecordSerializer, SupplierSerializer
 from .services import (
     compute_price_comparisons,
     compute_prior_purchase_deltas,
+    paid_supplier_branches,
     resolve_supplier_payment_statuses,
+    supplier_branch_payables,
+    supplier_payable_split,
     target_branches_for_supplier_payment,
 )
 from .utils import normalize_item_name
@@ -108,25 +110,14 @@ class SupplierViewSet(viewsets.ModelViewSet):
         if user.role not in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             return {}
         org_id = user.organization_id
-        totals = defaultdict(dict)
-        for row in (
-            PurchaseRecord.objects
-            .filter(supplier__organization_id=org_id, date__year=month.year, date__month=month.month)
-            .values('supplier_id', 'branch_id')
-            .annotate(total=Sum('amount'))
-        ):
-            totals[row['supplier_id']][row['branch_id']] = row['total'] or 0
-        for row in SupplierMonthlyPayableOverride.objects.filter(
-            supplier__organization_id=org_id, month=month,
-        ).values('supplier_id', 'branch_id', 'amount'):
-            totals[row['supplier_id']][row['branch_id']] = row['amount']
+        branch_ids = list(Branch.objects.filter(organization_id=org_id).values_list('id', flat=True))
+        paid = paid_supplier_branches(org_id, month, branch_ids)
         return {
             supplier_id: [
-                {'branch_id': branch_id, 'amount': amount}
+                {'branch_id': branch_id, 'amount': amount, 'paid': (supplier_id, branch_id) in paid}
                 for branch_id, amount in sorted(by_branch.items())
-                if amount
             ]
-            for supplier_id, by_branch in totals.items()
+            for supplier_id, by_branch in supplier_branch_payables(org_id, month, branch_ids).items()
         }
 
     @action(detail=True, methods=['patch'], url_path='monthly-payable')
@@ -179,6 +170,11 @@ class SupplierViewSet(viewsets.ModelViewSet):
         target_branch_ids = target_branches_for_supplier_payment(
             request.user.organization_id, month, supplier.id, branch_id,
         )
+        if paid and not branch_id:
+            # "All branches paid" settles what is left: a branch that already
+            # paid earlier keeps its own payment date.
+            settled = paid_supplier_branches(request.user.organization_id, month, target_branch_ids)
+            target_branch_ids = [bid for bid in target_branch_ids if (supplier.id, bid) not in settled]
         with transaction.atomic():
             for bid in target_branch_ids:
                 SupplierMonthlyPayment.objects.update_or_create(
@@ -233,18 +229,28 @@ class SupplierViewSet(viewsets.ModelViewSet):
             headers.append('インボイス番号')
         headers.append('支払状況')
         writer.writerow(headers)
+        org_id = request.user.organization_id
+        scope_branch_ids = [branch_id] if branch_id else list(
+            Branch.objects.filter(organization_id=org_id).values_list('id', flat=True),
+        )
+        split = supplier_payable_split(org_id, month, scope_branch_ids)
+        lines = []
         for row in serializer.data:
-            amount = row['payable_override'] if row['payable_override'] is not None else row['monthly_payable']
-            if not amount or int(amount) <= 0:
+            amounts = split.get(row['id'])
+            if not amounts:
                 continue
-            is_paid = bool((row.get('payment_status') or {}).get('paid'))
-            if unpaid_only and is_paid:
-                continue
+            # A supplier settled by some branches only gets one line per state,
+            # so an unpaid line always carries just what is still owed.
+            for is_paid in ((False,) if unpaid_only else (True, False)):
+                amount = amounts['paid' if is_paid else 'unpaid']
+                if int(amount) > 0:
+                    lines.append((row, int(amount), is_paid))
+        for row, amount, is_paid in lines:
             line = [
                 row['name'], row['bank_name'], row['bank_name_furigana'],
                 row['branch_name'], row['branch_name_furigana'],
                 row['account_type'], row['account_number'], row['account_holder_furigana'],
-                str(int(amount)),
+                str(amount),
             ]
             if include_tax:
                 line.append(row.get('invoice_number') or '')

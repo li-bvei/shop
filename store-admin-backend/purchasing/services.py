@@ -137,10 +137,10 @@ def compute_prior_purchase_deltas(records):
     return result
 
 
-def supplier_payable_branches_by_supplier(organization_id, month, branch_ids):
-    """Returns {supplier_id: set(branch_ids)} for every branch in `branch_ids`
-    that has a non-zero payable (purchases or manual override) for that supplier
-    in `month`. Used as the single source of truth for per-branch payment status."""
+def supplier_branch_payables(organization_id, month, branch_ids):
+    """Returns {supplier_id: {branch_id: amount}} for `month`: each branch's
+    purchase total, replaced by its manual payable override where one exists.
+    Branches with nothing owed are left out."""
     branch_ids = list(branch_ids)
     totals = defaultdict(dict)
     for row in (
@@ -154,7 +154,7 @@ def supplier_payable_branches_by_supplier(organization_id, month, branch_ids):
         .values('supplier_id', 'branch_id')
         .annotate(total=Sum('amount'))
     ):
-        totals[row['supplier_id']][row['branch_id']] = row['total'] or 0
+        totals[row['supplier_id']][row['branch_id']] = row['total'] or Decimal('0')
     for row in SupplierMonthlyPayableOverride.objects.filter(
         supplier__organization_id=organization_id,
         branch_id__in=branch_ids,
@@ -162,9 +162,49 @@ def supplier_payable_branches_by_supplier(organization_id, month, branch_ids):
     ).values('supplier_id', 'branch_id', 'amount'):
         totals[row['supplier_id']][row['branch_id']] = row['amount']
     return {
-        sid: {bid for bid, amt in by_b.items() if amt}
+        sid: {bid: amt for bid, amt in by_b.items() if amt}
         for sid, by_b in totals.items()
     }
+
+
+def supplier_payable_branches_by_supplier(organization_id, month, branch_ids):
+    """Returns {supplier_id: set(branch_ids)} for every branch in `branch_ids`
+    that has a non-zero payable (purchases or manual override) for that supplier
+    in `month`. Used as the single source of truth for per-branch payment status."""
+    return {
+        sid: set(by_b)
+        for sid, by_b in supplier_branch_payables(organization_id, month, branch_ids).items()
+    }
+
+
+def paid_supplier_branches(organization_id, month, branch_ids):
+    """Set of (supplier_id, branch_id) already marked paid for `month`."""
+    return set(
+        SupplierMonthlyPayment.objects.filter(
+            supplier__organization_id=organization_id,
+            branch_scope__in=list(branch_ids),
+            month=month,
+            paid=True,
+        ).values_list('supplier_id', 'branch_scope')
+    )
+
+
+def supplier_payable_split(organization_id, month, branch_ids):
+    """Returns {supplier_id: {'paid': amount, 'unpaid': amount}}.
+
+    Payment is recorded per branch, so one supplier can be half settled across
+    the chain. Anything that totals or transfers what is still owed must use
+    `unpaid` here, never the supplier's whole payable — otherwise the branch
+    that already paid gets paid again."""
+    branch_ids = list(branch_ids)
+    paid = paid_supplier_branches(organization_id, month, branch_ids)
+    result = {}
+    for sid, by_b in supplier_branch_payables(organization_id, month, branch_ids).items():
+        split = {'paid': Decimal('0'), 'unpaid': Decimal('0')}
+        for bid, amt in by_b.items():
+            split['paid' if (sid, bid) in paid else 'unpaid'] += amt
+        result[sid] = split
+    return result
 
 
 def resolve_supplier_payment_statuses(organization_id, month, branch_ids, supplier_ids=None):

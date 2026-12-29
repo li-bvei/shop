@@ -23,4 +23,4 @@ EXPOSE 8000
 # `docker run`/compose time. manage.py migrate is run as a one-off command
 # by the deployer, not automatically on every container start, so a bad
 # migration never silently rolls out with a container restart.
-CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "3", "--max-requests", "500", "--max-requests-jitter", "50"]
+CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "3", "--timeout", "60", "--max-requests", "500", "--max-requests-jitter", "50"]

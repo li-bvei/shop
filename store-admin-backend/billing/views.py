@@ -94,8 +94,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if instance.status == Invoice.Status.PAID:
             raise ValidationError({'status': ['paid-invoice-immutable']})
         new_date = serializer.validated_data.get('issue_date') or instance.issue_date
+        new_branch = serializer.validated_data.get('branch') or instance.branch
         assert_month_open(instance.branch_id, instance.issue_date)
-        assert_month_open(instance.branch_id, new_date)
+        assert_month_open(new_branch.id, new_date)
         try:
             invoice = serializer.save()
         except IntegrityError:
@@ -122,13 +123,16 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def mark_issued(self, request, pk=None):
         invoice = self.get_object()
-        assert_month_open(invoice.branch_id, invoice.issue_date)
+        # On a paid invoice this withdraws the payment, which belongs to the
+        # month it was received in rather than the month of issue.
+        was_paid = invoice.status == Invoice.Status.PAID
+        assert_month_open(invoice.branch_id, invoice.paid_date if was_paid else invoice.issue_date)
         invoice.status = Invoice.Status.ISSUED
         invoice.paid_date = None
         invoice.save(update_fields=['status', 'paid_date', 'updated_at'])
         log_audit(
             organization=request.user.organization, actor=request.user,
-            action='invoice.issue', target_type='invoice', target_id=invoice.id,
+            action='invoice.unpaid' if was_paid else 'invoice.issue', target_type='invoice', target_id=invoice.id,
             summary=f'{invoice.invoice_number} ({invoice.customer.name}) ¥{int(invoice.total_amount)}',
         )
         return Response(self.get_serializer(invoice).data)
@@ -143,6 +147,10 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 paid_date = date.fromisoformat(paid_date_raw)
             except ValueError:
                 raise ValidationError({'paid_date': ['Invalid date format YYYY-MM-DD.']})
+        if invoice.status == Invoice.Status.PAID:
+            assert_month_open(invoice.branch_id, invoice.paid_date)
+        elif invoice.status == Invoice.Status.DRAFT:
+            assert_month_open(invoice.branch_id, invoice.issue_date)
         assert_month_open(invoice.branch_id, paid_date)
         invoice.status = Invoice.Status.PAID
         invoice.paid_date = paid_date

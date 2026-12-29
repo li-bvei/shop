@@ -234,6 +234,19 @@ async function handleMarkPaid(inv: Invoice) {
   }
 }
 
+async function handleUndoPaid(inv: Invoice) {
+  try {
+    await ElMessageBox.confirm(t('billing.undoPaidConfirm', { no: inv.invoiceNumber }), t('common.confirm'), {
+      type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel'),
+    })
+    await markInvoiceIssued(inv.id)
+    ElMessage.success(t('common.savedSuccess'))
+    await loadData()
+  } catch (err) {
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(apiErrorText(err, 'common.saveFailed'))
+  }
+}
+
 async function handleDeleteInvoice(inv: Invoice) {
   try {
     await ElMessageBox.confirm(t('billing.deleteInvoiceConfirm', { no: inv.invoiceNumber }), t('common.confirm'), {
@@ -407,17 +420,17 @@ async function handleDeleteCustomer(c: CreditCustomer) {
             <div style="font-size: 11.5px; color: var(--text-tertiary)">{{ row.subject }}</div>
           </template>
         </el-table-column>
-        <el-table-column v-if="canSelectBranch" :label="t('purchasing.branch')" width="120">
+        <el-table-column v-if="canSelectBranch" :label="t('purchasing.branch')" width="110">
           <template #default="{ row }">{{ locale === 'ja' ? row.branchNameJa : row.branchNameZh }}</template>
         </el-table-column>
-        <el-table-column prop="issueDate" :label="t('billing.issueDate')" width="110" />
-        <el-table-column prop="dueDate" :label="t('billing.dueDate')" width="110" />
-        <el-table-column :label="t('billing.totalAmount')" width="120" align="right">
+        <el-table-column prop="issueDate" :label="t('billing.issueDate')" width="100" />
+        <el-table-column prop="dueDate" :label="t('billing.dueDate')" width="100" />
+        <el-table-column :label="t('billing.totalAmount')" width="126" align="right">
           <template #default="{ row }">
             <strong>{{ formatCurrency(row.totalAmount) }}</strong>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.status')" width="105">
+        <el-table-column :label="t('common.status')" width="91">
           <template #default="{ row }">
             <el-tag size="small" :type="statusTagType(row)" round>{{ statusLabel(row) }}</el-tag>
           </template>
@@ -442,8 +455,11 @@ async function handleDeleteCustomer(c: CreditCustomer) {
               <el-button v-if="row.status !== 'paid'" size="small" text type="success" :icon="Check" @click="handleMarkPaid(row)">
                 {{ t('billing.markPaid') }}
               </el-button>
-              <el-button circle text :icon="Edit" size="small" @click="openEditInvoice(row)" />
-              <el-button circle text :icon="Delete" size="small" @click="handleDeleteInvoice(row)" />
+              <el-button v-if="row.status === 'paid'" size="small" text type="warning" @click="handleUndoPaid(row)">
+                {{ t('billing.undoPaid') }}
+              </el-button>
+              <el-button v-if="row.status !== 'paid'" circle text :icon="Edit" size="small" @click="openEditInvoice(row)" />
+              <el-button v-if="row.status === 'draft'" circle text :icon="Delete" size="small" @click="handleDeleteInvoice(row)" />
             </template>
           </template>
         </el-table-column>

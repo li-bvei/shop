@@ -1,10 +1,14 @@
+from django.contrib.auth.hashers import check_password
 from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed as DRFAuthenticationFailed
 from rest_framework_simplejwt.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from branches.models import Branch
-from common.features import enabled_features_for_org
+from common.features import enabled_features_for_org, visible_features_for_org
 from organizations.demo import is_demo_organization
+from organizations.demo_session import create_demo_session
+from organizations.models import RegistrationRequest
 from staff.models import StaffMember
 
 from .models import User, UserPreference
@@ -20,11 +24,46 @@ class OrganizationScopedTokenObtainPairSerializer(TokenObtainPairSerializer):
     than the more legible up-front auth error a suspended tenant should
     get."""
 
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token['tv'] = user.token_version
+        return token
+
     def validate(self, attrs):
-        data = super().validate(attrs)
+        try:
+            data = super().validate(attrs)
+        except (AuthenticationFailed, DRFAuthenticationFailed):
+            # If the credentials don't match an existing User, check whether
+            # they belong to a pending/rejected self-registration request —
+            # ONLY when the submitted password matches the stored hash, so
+            # this cannot be used to enumerate applicants without their secret.
+            username = (attrs.get(self.username_field) or '').strip()
+            password = attrs.get('password') or ''
+            if username and password:
+                req = (
+                    RegistrationRequest.objects
+                    .filter(requested_account=username)
+                    .exclude(status=RegistrationRequest.Status.APPROVED)
+                    .order_by('-created_at', '-id')
+                    .first()
+                )
+                if req and check_password(password, req.password_hash):
+                    if req.status == RegistrationRequest.Status.PENDING:
+                        raise AuthenticationFailed('registration-pending', code='registration_pending')
+                    if req.status == RegistrationRequest.Status.REJECTED:
+                        raise AuthenticationFailed('registration-rejected', code='registration_rejected')
+            raise
         user = self.user
-        if not user.is_superuser and not user.organization.active:
+        if not user.is_superuser and user.organization.effective_subscription_status == 'suspended':
             raise AuthenticationFailed('organization-suspended', code='organization_suspended')
+        if not user.is_superuser and is_demo_organization(user.organization):
+            # Re-issue token pair carrying a tracked demo_sid so auto-reset
+            # knows this visitor is active and invalidates stale sessions.
+            refresh = self.get_token(user)
+            refresh['demo_sid'] = create_demo_session()
+            data['refresh'] = str(refresh)
+            data['access'] = str(refresh.access_token)
         return data
 
 
@@ -38,6 +77,11 @@ class MeSerializer(serializers.ModelSerializer):
     # The module keys this account may use — its Organization's entitlement,
     # inherited by every role (see common.features).
     enabledFeatures = serializers.SerializerMethodField()
+    entitledFeatures = serializers.SerializerMethodField()
+    hiddenFeatures = serializers.SerializerMethodField()
+    subscriptionStatus = serializers.SerializerMethodField()
+    plan = serializers.CharField(source='organization.plan', read_only=True)
+    expiresAt = serializers.SerializerMethodField()
     # Exposed in both locales (matching Branch's own name_zh/name_ja
     # convention) rather than one server-resolved string — this app never
     # picks a display locale on the backend, the frontend always does.
@@ -59,7 +103,8 @@ class MeSerializer(serializers.ModelSerializer):
             'account', 'displayName', 'role', 'branchId', 'staffMemberId',
             'organizationId', 'organizationNameZh', 'organizationNameJa',
             'branchNameZh', 'branchNameJa',
-            'isSuperuser', 'enabledFeatures', 'isDemo',
+            'isSuperuser', 'enabledFeatures', 'entitledFeatures', 'hiddenFeatures',
+            'subscriptionStatus', 'plan', 'expiresAt', 'isDemo',
         ]
 
     def get_displayName(self, obj):
@@ -69,7 +114,23 @@ class MeSerializer(serializers.ModelSerializer):
         return str(obj.organization_id) if obj.organization_id else None
 
     def get_enabledFeatures(self, obj):
+        return visible_features_for_org(obj.organization if obj.organization_id else None)
+
+    def get_entitledFeatures(self, obj):
         return enabled_features_for_org(obj.organization_id)
+
+    def get_hiddenFeatures(self, obj):
+        return list(obj.organization.hidden_features or []) if obj.organization_id else []
+
+    def get_subscriptionStatus(self, obj):
+        if obj.is_superuser or not obj.organization_id:
+            return 'active'
+        return obj.organization.effective_subscription_status
+
+    def get_expiresAt(self, obj):
+        if not obj.organization_id or not obj.organization.expires_at:
+            return None
+        return obj.organization.expires_at.isoformat()
 
     def get_isDemo(self, obj):
         return is_demo_organization(obj.organization if obj.organization_id else None)
@@ -112,6 +173,12 @@ class UserSerializer(serializers.ModelSerializer):
             self.fields['branchId'].queryset = Branch.objects.filter(organization_id=org_id)
             self.fields['staffMemberId'].queryset = StaffMember.objects.filter(branch__organization_id=org_id)
 
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token['tv'] = user.token_version
+        return token
+
     def validate(self, attrs):
         if self.instance is None and not attrs.get('password'):
             raise serializers.ValidationError({'password': ['This field is required when creating an account.']})
@@ -136,9 +203,8 @@ class UserSerializer(serializers.ModelSerializer):
             if not other_active_admins.exists():
                 raise serializers.ValidationError({'role': ['at least one active admin account must remain.']})
 
-        if role == User.Role.ADMIN:
-            # Admins see every branch; a stale branch/employee link would
-            # only confuse BranchScopedQuerysetMixin-style checks later.
+        if role in (User.Role.ADMIN, User.Role.ACCOUNTANT):
+            # Admins and accountants see every branch; no single-branch or employee link.
             attrs['branch'] = None
             attrs['staff_member'] = None
         elif role == User.Role.BRANCH:

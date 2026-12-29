@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import timedelta
+import logging
 import uuid
 
 from django.db import connection, transaction
@@ -12,11 +13,15 @@ from rest_framework_simplejwt.exceptions import AuthenticationFailed
 from organizations.demo import DEMO_ORG_CODE
 from organizations.models import DemoSession, DemoState, Organization
 
+logger = logging.getLogger(__name__)
+
 IDLE_TIMEOUT = timedelta(minutes=30)
 CLOSE_GRACE = timedelta(seconds=60)
 TOUCH_INTERVAL = timedelta(seconds=60)
 _LOCK_NAME = 'demo_showcase_reset'
-_LOCK_TIMEOUT_SECONDS = 30
+# Well under gunicorn's worker timeout, so a visitor who waits for somebody
+# else's reset is never cut off by the worker being killed.
+_LOCK_TIMEOUT_SECONDS = 15
 
 
 @contextmanager
@@ -128,10 +133,16 @@ def maybe_reset_demo_before_login(*, months: int = 3) -> bool:
       2. Either the demo tenant is missing, the local JST date has rolled over
          since `last_reset_date`, OR at least one session has used the demo
          since `last_reset_at`.
-    Returns True if a reset was performed."""
+    Returns True if a reset was performed.
+
+    Never raises: a reset that fails rolls back to the data that was there
+    before, and the visitor is let in to that instead of an error page."""
     from organizations.management.commands.seed_customer_demo import reset_demo_tenant
 
-    with demo_reset_lock():
+    with demo_reset_lock() as acquired:
+        if not acquired:
+            logger.warning('demo reset skipped: another reset still holds the lock')
+            return False
         now = timezone.now()
         today = timezone.localdate()
 
@@ -151,7 +162,11 @@ def maybe_reset_demo_before_login(*, months: int = 3) -> bool:
         if org_exists and not had_session_since_reset and not date_rolled_over:
             return False
 
-        reset_demo_tenant(months=months, quiet=True, use_lock=False)
+        try:
+            reset_demo_tenant(months=months, quiet=True, use_lock=False)
+        except Exception:
+            logger.exception('demo reset failed; keeping the previous demo data')
+            return False
         finished_at = timezone.now()
         with transaction.atomic():
             DemoSession.objects.filter(created_at__lte=finished_at).delete()

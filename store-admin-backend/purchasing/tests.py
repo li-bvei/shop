@@ -92,8 +92,8 @@ class SupplierMonthlyPayableOverrideTests(ApiTestCase):
         self.login_as(self.admin)
         listed = self.client.get('/api/suppliers/?month=2026-08').data[0]
         self.assertEqual(listed['branch_payables'], [
-            {'branch_id': self.branch_a.id, 'amount': 200},
-            {'branch_id': self.branch_b.id, 'amount': 300},
+            {'branch_id': self.branch_a.id, 'amount': 200, 'paid': False},
+            {'branch_id': self.branch_b.id, 'amount': 300, 'paid': False},
         ])
 
         # A manual override for one branch replaces just that branch's entry,
@@ -104,8 +104,8 @@ class SupplierMonthlyPayableOverrideTests(ApiTestCase):
         )
         listed = self.client.get('/api/suppliers/?month=2026-08').data[0]
         self.assertEqual(listed['branch_payables'], [
-            {'branch_id': self.branch_a.id, 'amount': 200},
-            {'branch_id': self.branch_b.id, 'amount': 500},
+            {'branch_id': self.branch_a.id, 'amount': 200, 'paid': False},
+            {'branch_id': self.branch_b.id, 'amount': 500, 'paid': False},
         ])
 
         # A branch account must never see another branch's totals through

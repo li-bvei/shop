@@ -121,8 +121,7 @@
 - 11-01 六项批次：会计金额格式、月报/年报打印、出勤重构、手机端、演示租户、系统内指南
 
 ## 未提交的内容
-- 12-28～12-29 切片 1～5 + V2 阶段 1～4 + V3 商业级改版 + `12_REVIEW_2026-12-29.md` 全部修复（待用户确认后提交并部署；共 15 个新 migration：`organizations 0007/0008/0009/0010/0011`、`dashboard 0001/0002`、`purchasing 0009`、`paymentmethods 0004`、`accounts 0006`、`branches 0004`、`dailyreports 0005`、`inventory 0002`、`billing 0001`、`staff 0005`）
-- 上线迁移前检查（B5）：生产环境执行 `migrate` 前先查 `SELECT organization_id, jan_code, COUNT(*) FROM inventory_product WHERE jan_code IS NOT NULL AND jan_code != '' GROUP BY organization_id, jan_code HAVING COUNT(*) > 1;` 确认无重复条码；首次更新线上演示数据时先执行 `seed_customer_demo --purge --confirm` 再 `seed_customer_demo --confirm`（C12）
+- 无
 
 ## 部署状态
 - 线上 = `c8657c4`（2026-12-29 部署，15 个迁移已应用；外网检查正常）

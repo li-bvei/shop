@@ -46,7 +46,8 @@
     - `EnforceReadOnlyRolesAndSubscription` 补齐至所有自定义 `permission_classes` 视图（`IsAdminRole`、`OrganizationView`、`scheduling`、`wages`、`promotions`）；`WagesView` 与 `wages/views.py` 补齐税理士全店只读与分店切换并隐藏写操作
     - 修复排班页与月报页 375px 手机横向溢出、供应商/请求书 1360px 操作列遮挡状态列、排班表主题 B PDF「出勤日数」列宽裁剪及进货/供应商 PDF 印鉴栏孤立翻页
     - `PublicRegistrationView` 改为先判 IP 限流再计全局额度并校验非字符串输入；`OrganizationScopedJWTAuthentication` 对无 `tv` 旧 token 视作版本 1，`VersionedTokenRefreshView` 刷新时同样校验 `token_version`/`demo_sid`；本人改密后自动签发新 token 避免立刻被踢；`AppShell.vue` 补齐 `billing` 顶栏标题；日报 PDF 费用表头改用正式列名
-  - **全量验证**：后端 **718/718** 全绿（含新增 `organizations.tests_review_2026_12_29` 12 项与 `dashboard.tests_bookkeeping` 7 项）；前端 `vue-tsc`、`oxlint`、`eslint`、`vite build` + **40/40** Node 单测（含 `test:i18n`）全绿；本地 MySQL 已完成迁移与大阪演示数据重建
+  - **全量验证**：后端 **718/718** 全绿（含新增 `organizations.tests_review_2026_12_29` 12 项与 `dashboard.tests_bookkeeping` 7 项）；前端 `vue-tsc`、`oxlint`、`eslint`、`vite build` + **43/43** Node 单测（含 `test:i18n` 与 `test:daily-report-dirty`）全绿；本地 MySQL 已完成迁移与大阪演示数据重建
+- 12-30 修复日报页打开当日未改任何数字离开仍弹「有未保存的内容」误报：`DailyReportView.vue` 加载时先完成支付方式键同步与钱箱面额归一化，并用规范化快照 `dailyReportSnapshotKey` 判定脏状态，避免子组件异步补空键与初始化双加载触发误判；新增单测 `tests/dailyReportDirty.test.ts`（3/3 通过）
 - 12-29 V3 商业级体验与专业单据大改版（未提交/未部署，新增 3 个 migration：`organizations 0009`、`billing 0001`、`staff 0005`）：
   - **统一曜石青绿 Bento 指挥舱 + 原地切换门店 + 月次締め收口到抽屉**：
     - 重写 `DashboardView.vue` 并扩展 `DashboardSummaryView` 支持 `?branch=<id>`：顶部新增「全店合计 / 各门店」胶囊切换条；上半区将主卡与右侧「实时经营雷达」统一为深曜石指挥舱视觉语言（配青绿发光环形月度目标进度盘），消除黑卡与白卡并排割裂感；下半区 14 日趋势折线与门店排名榜统一青绿数据色与圆角体系；点击门店榜不再意外跳转到日报，改为原地切换/取消该门店的看板聚焦视图（带「查看中」高亮与「返回全店」按钮）

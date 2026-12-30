@@ -34,10 +34,13 @@ import DailyReportForm, {
   computeCashRegisterTotal,
   computeDerived,
   normalizeDailyReportFormData,
+  createEmptyCashRegisterCounts,
   createEmptyCashRegisterFloat,
+  syncPaymentAmountKeysOn,
   type DailyReportFormData,
   type PreviousCashDay,
 } from '@/components/DailyReportForm.vue'
+import { dailyReportSnapshotKey } from '@/utils/dailyReportDirty'
 import {
   formatCurrency, formatSignedCurrency, branchDisplayName, todayJst, formatDateKanji,
   formatAccountingCurrency, formatAccountingNumber, excelAmount, EXCEL_CURRENCY_FORMAT, EXCEL_COUNT_FORMAT,
@@ -93,8 +96,8 @@ const reportForm = reactive<DailyReportFormData>(normalizeDailyReportFormData({}
 // away silently by switching branch/date, leaving the page or reloading.
 // '' until the first load finishes.
 const savedFormJson = ref('')
-const formDirty = computed(() => savedFormJson.value !== '' && JSON.stringify(reportForm) !== savedFormJson.value)
-function markFormSaved() { savedFormJson.value = JSON.stringify(reportForm) }
+const formDirty = computed(() => savedFormJson.value !== '' && dailyReportSnapshotKey(reportForm) !== savedFormJson.value)
+function markFormSaved() { savedFormJson.value = dailyReportSnapshotKey(reportForm) }
 useUnsavedChangesGuard(() => formDirty.value)
 // True while a branch/date is being loaded: saving then would send the
 // previous day's report id with the new date (and move that report).
@@ -747,7 +750,10 @@ async function fillReport(seq: number) {
   reportForm.morningGroupCount = source.morningGroupCount
   reportForm.paymentAmounts = { ...source.paymentAmounts }
   reportForm.expenses = source.expenses.map((e) => ({ ...e }))
-  reportForm.cashRegisterCounts = { ...source.cashRegisterCounts }
+  reportForm.cashRegisterCounts = {
+    ...createEmptyCashRegisterCounts(),
+    ...source.cashRegisterCounts,
+  }
   reportForm.note = source.note ?? ''
   // The float belongs to the report. A saved report (or a draft that has
   // one) keeps its own; a day nobody has saved yet starts from the previous
@@ -760,6 +766,9 @@ async function fillReport(seq: number) {
     const remaining = previous.previousCashRemaining(methods)
     reportForm.paymentAmounts[String(autoMethod.id)] = remaining !== null && remaining < 0 ? -remaining : 0
   }
+  // Sync payment method keys right here before snapshotting so child forms'
+  // own async loadReferenceData() never mutates paymentAmounts into a false dirty state.
+  syncPaymentAmountKeysOn(reportForm.paymentAmounts, methods)
 
   const ownFloat = floatIsRecorded(source.cashRegisterFloat) ? source.cashRegisterFloat : null
   const savedFloat = seed.id !== null ? seed.cashRegisterFloat : null
@@ -770,6 +779,8 @@ async function fillReport(seq: number) {
   await nextTick()
   markFormSaved()
 }
+
+let mountedReady = false
 
 onMounted(async () => {
   await branchStore.ensureLoaded()
@@ -784,6 +795,7 @@ onMounted(async () => {
   if (typeof route.query.date === 'string' && route.query.date) {
     reportDate.value = route.query.date
   }
+  mountedReady = true
   await loadReport()
   fetchOrganization().then((org) => {
     orgInfo.value = org
@@ -806,6 +818,7 @@ onBeforeUnmount(() => {
 // restoring them does not load (or ask) again.
 let revertingSwitch = false
 watch([branchId, reportDate], async (_next, [oldBranch, oldDate]) => {
+  if (!mountedReady) return
   if (revertingSwitch) { revertingSwitch = false; return }
   if (formDirty.value && !(await confirmDiscardChanges())) {
     revertingSwitch = true
@@ -845,7 +858,7 @@ async function handleSubmit() {
       clearDraft(branchId.value, reportDate.value)
       refreshPendingDrafts()
       viewingUnsyncedDraft.value = false
-      savedFormJson.value = JSON.stringify(snapshot)
+      savedFormJson.value = dailyReportSnapshotKey(snapshot)
       const fresh = await fetchDailyReport(branchId.value, reportDate.value)
       reportUpdatedAt.value = fresh.updatedAt
       ElMessage.success(t('dailyReport.savedSuccess'))
@@ -875,7 +888,7 @@ async function handleSubmit() {
       refreshPendingDrafts()
       viewingUnsyncedDraft.value = true
       // Kept on this device as a draft, so leaving now loses nothing.
-      savedFormJson.value = JSON.stringify(snapshot)
+      savedFormJson.value = dailyReportSnapshotKey(snapshot)
       ElMessage({ type: 'warning', message: t('dailyReport.savedLocallyOffline'), duration: 5000 })
     }
   } finally {

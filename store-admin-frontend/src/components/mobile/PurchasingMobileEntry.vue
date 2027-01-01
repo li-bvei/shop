@@ -27,7 +27,8 @@ import PurchaseEntryFields from '@/components/mobile/PurchaseEntryFields.vue'
 const { t, locale } = useI18n()
 const auth = useAuthStore()
 const branchStore = useBranchStore()
-const isAdmin = computed(() => auth.role === 'admin')
+// Head office and accountants look at every branch; only a branch enters.
+const viewsAll = computed(() => auth.role !== 'branch')
 
 const PAGE_SIZE = 20
 const suppliers = ref<Supplier[]>([])
@@ -48,7 +49,7 @@ const loading = ref(false)
 
 const filters = reactive({
   month: currentMonthJst() as string,
-  branchId: isAdmin.value ? '' : (auth.branchId ?? ''),
+  branchId: viewsAll.value ? '' : (auth.branchId ?? ''),
   supplierId: '',
   itemName: '',
   priceChange: '' as '' | 'up' | 'down',
@@ -57,7 +58,7 @@ const filters = reactive({
 const activeFilterCount = computed(() => {
   let n = 0
   if (filters.month !== currentMonthJst()) n++
-  if (isAdmin.value && filters.branchId) n++
+  if (viewsAll.value && filters.branchId) n++
   if (filters.supplierId) n++
   if (filters.itemName.trim()) n++
   if (filters.priceChange) n++
@@ -79,7 +80,7 @@ async function load(reset = true) {
   const seq = ++loadSeq
   const scope = {
     month: filters.month,
-    narrowed: !!(filters.supplierId || filters.itemName.trim() || filters.priceChange || (isAdmin.value && filters.branchId)),
+    narrowed: !!(filters.supplierId || filters.itemName.trim() || filters.priceChange || (viewsAll.value && filters.branchId)),
   }
   loading.value = true
   try {
@@ -213,7 +214,7 @@ const filterOpen = ref(false)
 function applyFilters() { filterOpen.value = false; void load() }
 function resetFilters() {
   Object.assign(filters, {
-    month: currentMonthJst(), branchId: isAdmin.value ? '' : (auth.branchId ?? ''),
+    month: currentMonthJst(), branchId: viewsAll.value ? '' : (auth.branchId ?? ''),
     supplierId: '', itemName: '', priceChange: '', ordering: '-date',
   })
 }
@@ -243,16 +244,16 @@ async function openHistory(record: PurchaseRecord) {
       <p class="pme-total">{{ totalLabel }}<strong>{{ formatCurrency(monthTotal) }}</strong></p>
     </header>
 
-    <section v-if="!isAdmin" class="pme-card" aria-labelledby="pme-new">
+    <section v-if="!viewsAll" class="pme-card" data-tour="purchase-entry" aria-labelledby="pme-new">
       <h2 id="pme-new" class="pme-h">{{ t('purchasing.mNewTitle') }}</h2>
       <p class="pme-note">{{ t('purchasing.mCarryOver') }}</p>
       <PurchaseEntryFields ref="fields" v-model:row="row" :suppliers="suppliers" />
       <p v-if="savedBadge" class="pme-saved" role="status">{{ t('purchasing.savedPulse') }}</p>
       <button type="button" class="pme-btn pme-btn-primary" :disabled="saving" @click="saveAndContinue">{{ t('purchasing.mSaveNext') }}</button>
     </section>
-    <p v-else class="pme-note pme-viewonly">{{ t('purchasing.mViewOnly') }}</p>
+    <p v-else-if="auth.role === 'admin'" class="pme-note pme-viewonly">{{ t('purchasing.mViewOnly') }}</p>
 
-    <section class="pme-list" aria-labelledby="pme-records">
+    <section class="pme-list" data-tour="purchase-records" aria-labelledby="pme-records">
       <div class="pme-list-head">
         <h2 id="pme-records" class="pme-h">{{ t('purchasing.mRecordsTitle') }}<span class="pme-count">{{ t('purchasing.mCount', { count: totalCount }) }}</span></h2>
         <button type="button" class="pme-btn pme-btn-ghost pme-filter-btn" @click="filterOpen = true">
@@ -264,7 +265,7 @@ async function openHistory(record: PurchaseRecord) {
       <p v-if="!loading && !records.length" class="pme-note pme-empty">{{ t('purchasing.empty') }}</p>
       <article v-for="rec in records" :key="rec.id" class="pme-rec">
         <div class="pme-rec-top">
-          <span class="pme-rec-date">{{ rec.date }}<template v-if="isAdmin"> ・ {{ branchName(rec.branchId) }}</template></span>
+          <span class="pme-rec-date">{{ rec.date }}<template v-if="viewsAll"> ・ {{ branchName(rec.branchId) }}</template></span>
           <strong class="pme-rec-amount">{{ formatCurrency(rec.amount) }}</strong>
         </div>
         <div class="pme-rec-item">{{ rec.itemName }}</div>
@@ -276,7 +277,7 @@ async function openHistory(record: PurchaseRecord) {
         <p v-if="rec.note" class="pme-rec-note">{{ rec.note }}</p>
         <div class="pme-rec-actions">
           <button type="button" class="pme-btn pme-btn-ghost" @click="openHistory(rec)">{{ t('purchasing.mPriceHistory') }}</button>
-          <button v-if="!isAdmin" type="button" class="pme-btn pme-btn-ghost" @click="openEdit(rec)">{{ t('purchasing.mEditRecord') }}</button>
+          <button v-if="!viewsAll" type="button" class="pme-btn pme-btn-ghost" @click="openEdit(rec)">{{ t('purchasing.mEditRecord') }}</button>
         </div>
       </article>
       <button v-if="hasMore" type="button" class="pme-btn pme-btn-ghost pme-more" :disabled="loading" @click="loadMore">{{ t('purchasing.mLoadMore') }}</button>
@@ -298,7 +299,7 @@ async function openHistory(record: PurchaseRecord) {
           <label class="pme-label" for="pme-f-month">{{ t('purchasing.mMonth') }}</label>
           <input id="pme-f-month" v-model="filters.month" class="pme-input" type="month">
         </div>
-        <div v-if="isAdmin" class="pme-field">
+        <div v-if="viewsAll" class="pme-field">
           <label class="pme-label" for="pme-f-branch">{{ t('purchasing.branch') }}</label>
           <select id="pme-f-branch" v-model="filters.branchId" class="pme-input">
             <option value="">{{ t('purchasing.allBranches') }}</option>

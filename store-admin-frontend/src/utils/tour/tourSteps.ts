@@ -6,7 +6,11 @@ export type TourRole = 'admin' | 'branch' | 'staff' | 'accountant'
 
 export interface TourStep {
   key: string
-  target: string
+  /** What to light up on the page. */
+  target?: string
+  /** On a phone: the button of the bottom bar this step is about, lit up
+   * together with `target` on the page it opens. */
+  tab?: string
   /** The page it is on; left out for what is on every page. */
   route?: string
   /** Opens last month's figures: in the first days of a month this month's
@@ -57,6 +61,39 @@ const ACTIONS: Record<TourRole, TourAction[]> = {
 export function tourSteps(role: TourRole, enabledFeatures: readonly string[]): TourStep[] {
   const steps = STEPS[role].filter((step) => !step.feature || enabledFeatures.includes(step.feature))
   return steps.length ? steps : [menu]
+}
+
+// On a phone the bottom bar is the way around, so there the tour simply goes
+// along it: every button once, from left to right.
+const TAB_STEPS: Record<string, TourStep> = {
+  '/dashboard': { key: 'home', target: 'revenue' },
+  '/monthly-analysis': monthly,
+  '/daily-report': { key: 'dailyReport', target: 'daily-sales' },
+  '/purchasing': { key: 'purchasing', target: 'purchase-entry' },
+  '/my-availability': { key: 'myAvailability', target: 'my-availability' },
+  '/my-attendance': { key: 'punch', target: 'punch' },
+  '/my-shifts': { key: 'myShifts', target: 'next-shift' },
+  '/my-wages': { key: 'myWages', target: 'my-wages' },
+}
+// The same button, for those who can only look at what is behind it.
+const purchasingView: TourStep = { key: 'purchasingView', target: 'purchase-records' }
+const TAB_STEPS_OF_ROLE: Partial<Record<TourRole, Record<string, TourStep>>> = {
+  admin: { '/purchasing': purchasingView },
+  accountant: {
+    '/dashboard': { key: 'revenue', target: 'revenue' },
+    '/monthly-analysis': { key: 'export', target: 'accounting-export', lastMonth: true },
+    '/daily-report': { key: 'dailyReportView', target: 'daily-sales' },
+    '/purchasing': purchasingView,
+  },
+}
+
+/** `tabs`: the pages on the bottom bar, in order. その他 always comes last. */
+export function phoneTourSteps(role: TourRole, tabs: readonly string[]): TourStep[] {
+  const steps = tabs.flatMap((path): TourStep[] => {
+    const step = TAB_STEPS_OF_ROLE[role]?.[path] ?? TAB_STEPS[path]
+    return step ? [{ ...step, route: path, tab: path }] : []
+  })
+  return [...steps, { key: 'menu', tab: 'more' }]
 }
 
 export function tourActions(role: TourRole): TourAction[] {

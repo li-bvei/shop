@@ -3,8 +3,11 @@ from datetime import timedelta
 from django.contrib.auth.hashers import make_password
 from django.utils import timezone
 
+from accounts.models import User
+from branches.models import Branch
+from organizations.models import Organization
 from paymentmethods.models import PaymentMethodDef
-from common.test_utils import ApiTestCase
+from common.test_utils import TEST_PASSWORD, ApiTestCase
 
 from .models import CashRegisterDefaults, DailyReport, DailyReportHistory
 from .report_lock import issue_unlock_token
@@ -332,6 +335,25 @@ class CashRegisterDefaultsTests(ApiTestCase):
         resp = self.client.get(f'/api/cash-register-defaults/?branch={self.branch_a.id}')
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['expected_total'], 99999)
+
+    def test_accountant_reads_the_branches_of_its_own_company_and_changes_none(self):
+        # Without this the whole daily report failed to open for accountants.
+        CashRegisterDefaults.objects.create(branch=self.branch_a, expected_total=99999)
+        other = Branch.objects.create(
+            id='other-branch', organization=Organization.objects.create(code='other', name_zh='别家', name_ja='他社'),
+            code='o', name_zh='别家店', name_ja='他社店',
+        )
+        self.login_as(User.objects.create_user(
+            username='test-accountant', password=TEST_PASSWORD, role=User.Role.ACCOUNTANT, organization=self.org,
+        ))
+        url = '/api/cash-register-defaults/?branch='
+        resp = self.client.get(f'{url}{self.branch_a.id}')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data['expected_total'], 99999)
+        self.assertEqual(self.client.get(f'{url}{other.id}').status_code, 404)
+        resp = self.client.patch(f'{url}{self.branch_a.id}', {'expected_total': 1}, format='json')
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(CashRegisterDefaults.objects.get(branch=self.branch_a).expected_total, 99999)
 
     def test_editing_defaults_never_touches_saved_reports(self):
         report = DailyReport.objects.create(

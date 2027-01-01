@@ -2,38 +2,13 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { More } from '@element-plus/icons-vue'
-import { PRIMARY_PATHS, useNavItems, type NavItem } from '@/composables/useNavItems'
-import { useAuthStore } from '@/stores/auth'
+import { tabLabelKey, useNavItems, type NavItem } from '@/composables/useNavItems'
 import MobileSheet from '@/components/mobile/MobileSheet.vue'
 
 const route = useRoute()
 const router = useRouter()
-const auth = useAuthStore()
-const { navItems, systemItems } = useNavItems()
+const { tabItems, overflowItems } = useNavItems()
 
-// PRIMARY_PATHS get a tab each. Everything else — and any
-// item the account isn't entitled to, which `navItems` has already dropped —
-// stays reachable through その他, so role/feature gating is exactly the
-// desktop sidebar's, never a second copy of it.
-const SHORT_LABEL_KEYS: Record<string, string> = {
-  '/dashboard': 'nav.tabHome',
-  '/monthly-analysis': 'nav.tabManagement',
-  '/daily-report': 'nav.tabDailyReport',
-  '/purchasing': 'nav.tabPurchasing',
-}
-
-const primaryItems = computed<NavItem[]>(() => {
-  // Staff and platform super admins have none of those four screens; give
-  // them their own first few entries directly instead of an empty bar.
-  if (auth.isSuperuser || auth.role === 'staff') return navItems.value.filter((i) => !i.external).slice(0, 4)
-  return navItems.value.filter((i) => PRIMARY_PATHS.includes(i.path))
-})
-const overflowItems = computed<NavItem[]>(() => [
-  ...navItems.value.filter((i) => !primaryItems.value.includes(i)),
-  ...systemItems.value,
-])
-
-function labelKey(item: NavItem) { return SHORT_LABEL_KEYS[item.path] ?? item.labelKey }
 function isActive(item: NavItem) { return route.path === item.path || route.path.startsWith(`${item.path}/`) }
 const moreActive = computed(() => overflowItems.value.some((i) => !i.external && isActive(i)))
 
@@ -47,15 +22,15 @@ function go(item: NavItem) { moreOpen.value = false; router.push(item.path) }
 <template>
   <nav class="mnav no-print" :aria-label="$t('nav.mobileNavLabel')">
     <router-link
-      v-for="item in primaryItems" :key="item.path" :to="item.path" class="mnav-tab"
+      v-for="item in tabItems" :key="item.path" :to="item.path" class="mnav-tab" :data-tour="`tab:${item.path}`"
       :class="{ 'is-active': isActive(item) }" :aria-current="isActive(item) ? 'page' : undefined"
     >
       <el-icon :size="24"><component :is="item.icon" /></el-icon>
-      <span class="mnav-label">{{ $t(labelKey(item)) }}</span>
+      <span class="mnav-label">{{ $t(tabLabelKey(item)) }}</span>
     </router-link>
     <button
       v-if="overflowItems.length" type="button" class="mnav-tab" :class="{ 'is-active': moreActive }"
-      data-tour="menu" aria-haspopup="dialog" @click="moreOpen = true"
+      data-tour="tab:more" aria-haspopup="dialog" @click="moreOpen = true"
     >
       <el-icon :size="24"><More /></el-icon>
       <span class="mnav-label">{{ $t('nav.tabMore') }}</span>

@@ -196,7 +196,7 @@ async function copyFromPreviousMonth() {
 
 <template>
   <div class="my-availability-view">
-    <div class="card">
+    <div class="card" data-tour="my-availability">
       <div class="page-header">
         <div>
           <h3>{{ t('nav.myAvailability') }}</h3>

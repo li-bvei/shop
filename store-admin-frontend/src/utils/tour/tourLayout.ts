@@ -47,3 +47,48 @@ export function tourScroll(target: Box, card: Size, screen: Size, headerHeight: 
   if (target.top >= topLimit && target.top + target.height <= bottomLimit) return 0
   return target.top - topLimit
 }
+
+const MIN_LIT = 48 // less of a page than this is not worth lighting up
+
+/** The phone's way: the card always sits right above the bottom bar, the
+ * button it talks about is lit below it and the page above it. */
+export function tabLayout(tab: Box, target: Box | null, card: Size, screen: Size): { card: { left: number; top: number }; tab: Box; spot: Box | null } {
+  const lit = { left: tab.left + 2, top: tab.top + 2, width: tab.width - 4, height: tab.height - 4 }
+  const cardTop = Math.max(MARGIN, tab.top - GAP - card.height)
+  const place = { left: (screen.width - card.width) / 2, top: cardTop }
+  if (!target) return { card: place, tab: lit, spot: null }
+
+  const left = Math.max(MARGIN / 2, target.left - PADDING)
+  const top = Math.max(MARGIN / 2, target.top - PADDING)
+  const right = Math.min(screen.width - MARGIN / 2, target.left + target.width + PADDING)
+  const bottom = Math.min(cardTop - GAP, target.top + target.height + PADDING)
+  const spot = { left, top, width: right - left, height: bottom - top }
+  return { card: place, tab: lit, spot: spot.width >= MIN_LIT && spot.height >= Math.min(MIN_LIT, target.height) ? spot : null }
+}
+
+/** One frame of the way from `from` to `to`; arrives exactly. `share` is how
+ * much of the remaining distance this frame covers, 1 = all of it. */
+export function approach(from: Box, to: Box, share: number): Box {
+  const keys = ['left', 'top', 'width', 'height'] as const
+  if (share >= 1 || keys.every((key) => Math.abs(to[key] - from[key]) < 0.5)) return to
+  const at = (key: typeof keys[number]) => from[key] + (to[key] - from[key]) * share
+  return { left: at('left'), top: at('top'), width: at('width'), height: at('height') }
+}
+
+/** A box of the same centre, from which a light opens up. */
+export function shrunk(box: Box, scale: number): Box {
+  const width = box.width * scale
+  const height = box.height * scale
+  return { left: box.left + (box.width - width) / 2, top: box.top + (box.height - height) / 2, width, height }
+}
+
+/** An SVG path for the whole screen with rounded holes (fill rule evenodd). */
+export function shadePath(holes: Box[], screen: Size, radius: number): string {
+  const px = (value: number) => Math.round(value * 10) / 10
+  return holes.reduce((path, { left, top, width, height }) => {
+    const r = Math.max(0, Math.min(radius, width / 2, height / 2))
+    const corner = (dx: number, dy: number) => `a${px(r)} ${px(r)} 0 0 1 ${px(dx)} ${px(dy)}`
+    return `${path}M${px(left + r)} ${px(top)}h${px(width - 2 * r)}${corner(r, r)}v${px(height - 2 * r)}${corner(-r, r)}`
+      + `h${px(2 * r - width)}${corner(-r, -r)}v${px(2 * r - height)}${corner(r, -r)}z`
+  }, `M0 0h${px(screen.width)}v${px(screen.height)}H0z`)
+}

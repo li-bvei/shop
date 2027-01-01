@@ -217,14 +217,15 @@ class ReportUnlockView(APIView):
 class CashRegisterDefaultsView(APIView):
     """GET/PATCH /api/cash-register-defaults/?branch=<id> — the branch's
     standing float default for the 5 small denominations plus its レジ固定
-    金額 (expected total). `branch` is required for admin accounts (which
-    aren't tied to one branch); branch/staff accounts always act on their
-    own branch and the query param is ignored for them. Lazily created on
-    first access, same convention as accounts.UserPreference."""
+    金額 (expected total). `branch` is required for admin and accountant
+    accounts (which aren't tied to one branch; an accountant only ever
+    reads); branch/staff accounts always act on their own branch and the
+    query param is ignored for them. Lazily created on first access, same
+    convention as accounts.UserPreference."""
 
     def _resolve_branch(self, request):
         user = request.user
-        if user.role == user.Role.ADMIN:
+        if user.role in (user.Role.ADMIN, user.Role.ACCOUNTANT):
             branch_id = request.query_params.get('branch') or request.data.get('branch')
             if not branch_id:
                 raise ValidationError({'branch': ['This field is required for admin accounts.']})

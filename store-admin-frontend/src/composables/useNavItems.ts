@@ -7,7 +7,15 @@ import { useAuthStore } from '@/stores/auth'
 
 /** The four screens a manager actually lives in: tabs of their own on the
  * phone's bottom bar, where everything else is behind その他. */
-export const PRIMARY_PATHS = ['/dashboard', '/monthly-analysis', '/daily-report', '/purchasing']
+const PRIMARY_PATHS = ['/dashboard', '/monthly-analysis', '/daily-report', '/purchasing']
+
+const SHORT_LABEL_KEYS: Record<string, string> = {
+  '/dashboard': 'nav.tabHome',
+  '/monthly-analysis': 'nav.tabManagement',
+  '/daily-report': 'nav.tabDailyReport',
+  '/purchasing': 'nav.tabPurchasing',
+}
+export function tabLabelKey(item: NavItem) { return SHORT_LABEL_KEYS[item.path] ?? item.labelKey }
 
 export interface NavItem {
   path: string
@@ -93,5 +101,20 @@ export function useNavItems() {
       { path: '/settings', icon: Setting, labelKey: 'nav.settings' },
     ]
   })
-  return { navItems, systemItems }
+
+  // The phone's bottom bar. PRIMARY_PATHS get a tab each. Everything else —
+  // and any item the account isn't entitled to, which `navItems` has already
+  // dropped — stays reachable through その他, so role/feature gating is
+  // exactly the desktop sidebar's, never a second copy of it.
+  const tabItems = computed<NavItem[]>(() => {
+    // Staff and platform super admins have none of those four screens; give
+    // them their own first few entries directly instead of an empty bar.
+    if (auth.isSuperuser || auth.role === 'staff') return navItems.value.filter((i) => !i.external).slice(0, 4)
+    return navItems.value.filter((i) => PRIMARY_PATHS.includes(i.path))
+  })
+  const overflowItems = computed<NavItem[]>(() => [
+    ...navItems.value.filter((i) => !tabItems.value.includes(i)),
+    ...systemItems.value,
+  ])
+  return { navItems, systemItems, tabItems, overflowItems }
 }

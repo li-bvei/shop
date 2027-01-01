@@ -1,7 +1,9 @@
 <script setup lang="ts">
 /**
  * The first-visit tour: a welcome card, a handful of spots lit up one by one
- * on the real pages, and a last card that says what to do next.
+ * on the real pages, and a last card that says what to do next. On a phone
+ * it goes along the buttons of the bottom bar, one by one, and lights up the
+ * button together with the page it opens.
  *
  * Opens by itself the first time somebody enters the demo with a role (per
  * browser); everybody else starts it from the operation guide. It only
@@ -14,23 +16,27 @@ import { useI18n } from 'vue-i18n'
 
 import { useGuidedTour } from '@/composables/useGuidedTour'
 import { useIsMobile } from '@/composables/useIsMobile'
-import { PRIMARY_PATHS, useNavItems } from '@/composables/useNavItems'
+import { tabLabelKey, useNavItems } from '@/composables/useNavItems'
 import { useAuthStore } from '@/stores/auth'
 import { todayJst } from '@/utils/format'
-import { tourLayout, tourScroll, type Box } from '@/utils/tour/tourLayout'
-import { previousMonth, tourActions, tourSteps, type TourAction } from '@/utils/tour/tourSteps'
+import { approach, shadePath, shrunk, tabLayout, tourLayout, tourScroll, type Box } from '@/utils/tour/tourLayout'
+import { phoneTourSteps, previousMonth, tourActions, tourSteps, type TourAction, type TourStep } from '@/utils/tour/tourSteps'
 
 const TARGET_TIMEOUT_MS = 6000
+const GLIDE_MS = 75 // the lights cover two thirds of the way in this time
+const LIGHT_RADIUS = 14
 
 const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const isMobile = useIsMobile()
-const { navItems } = useNavItems()
+const { navItems, systemItems, tabItems, overflowItems } = useNavItems()
 const { isOpen, hasSeen, markSeen } = useGuidedTour()
 
-const steps = computed(() => tourSteps(auth.role, auth.enabledFeatures))
+const steps = computed(() => (isMobile.value
+  ? phoneTourSteps(auth.role, tabItems.value.map((i) => i.path))
+  : tourSteps(auth.role, auth.enabledFeatures)))
 const actions = computed(() => tourActions(auth.role))
 
 // 0 = welcome, 1…n = the spots, n + 1 = the last card.
@@ -41,9 +47,18 @@ const isLast = computed(() => index.value > steps.value.length)
 
 /** The screens the tour didn't stop at, for "everything else is here". */
 const otherScreens = computed(() => {
-  const shown = new Set([...steps.value.map((s) => s.route), ...(isMobile.value ? PRIMARY_PATHS : [])])
-  const names = navItems.value.filter((i) => !i.external && !shown.has(i.path)).map((i) => t(i.labelKey))
+  const shown = new Set(steps.value.map((s) => s.route))
+  const items = isMobile.value ? overflowItems.value : [...navItems.value.filter((i) => !shown.has(i.path)), ...systemItems.value]
+  const names = items.filter((i) => !i.external).map((i) => t(i.labelKey))
   return names.slice(0, 6).join(locale.value === 'ja' ? '・' : '、')
+})
+
+/** What the lit button of the bottom bar is called. */
+const tabName = computed(() => {
+  const tab = step.value?.tab
+  if (!tab) return ''
+  const item = tabItems.value.find((i) => i.path === tab)
+  return t('tour.tabName', { name: t(item ? tabLabelKey(item) : 'nav.tabMore') })
 })
 
 const title = computed(() => {
@@ -53,16 +68,27 @@ const title = computed(() => {
 const body = computed(() => {
   if (step.value) return t(`tour.steps.${step.value.key}.body`, { screens: otherScreens.value })
   const card = isLast.value ? 'finish' : 'welcome'
-  return t(`tour.${card}.${auth.isDemo ? 'demoBody' : 'liveBody'}`, { count: steps.value.length })
+  const places = t(isMobile.value ? 'tour.tabPlaces' : 'tour.places', { count: steps.value.length })
+  return t(`tour.${card}.${auth.isDemo ? 'demoBody' : 'liveBody'}`, { places })
 })
 
 // --- Position ------------------------------------------------------------
 
+/** What is drawn at the moment; on its way to where it should be. */
+interface Scene { card: Box; spot: Box | null; tab: Box | null }
+
 const cardEl = ref<HTMLElement>()
-const cardPos = ref({ left: 0, top: 0 })
-const spot = ref<Box | null>(null)
+const scene = ref<Scene>()
+const screen = ref({ width: 0, height: 0 })
 let targetEl: HTMLElement | null = null
+let tabEl: HTMLElement | null = null
 let frame = 0
+let drawnAt = 0
+
+const shade = computed(() => {
+  const lights = [scene.value?.spot, scene.value?.tab].filter((box) => !!box)
+  return `path(evenodd, "${shadePath(lights, screen.value, LIGHT_RADIUS)}")`
+})
 
 const screenSize = () => ({ width: document.documentElement.clientWidth, height: window.innerHeight })
 const cardSize = () => ({ width: cardEl.value?.offsetWidth ?? 0, height: cardEl.value?.offsetHeight ?? 0 })
@@ -70,15 +96,39 @@ function boxOf(el: HTMLElement): Box {
   const { left, top, width, height } = el.getBoundingClientRect()
   return { left, top, width, height }
 }
+const shownBox = (el: HTMLElement | null) => (el && isShown(el) ? boxOf(el) : null)
+const px = (box: Box) => ({ left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` })
+
+function wantedScene(): Scene {
+  const size = cardSize()
+  const tab = shownBox(tabEl)
+  if (tab) {
+    const { card, ...lights } = tabLayout(tab, shownBox(targetEl), size, screenSize())
+    return { card: { ...card, ...size }, ...lights }
+  }
+  const { card, spot } = tourLayout(shownBox(targetEl), size, screenSize())
+  return { card: { ...card, ...size }, spot, tab: null }
+}
 
 // Measured on every frame while open: figures arrive after the page does
-// and push things around, and the light has to stay on its target.
+// and push things around, and the light has to stay on its target — and the
+// target clear of the card.
 function follow() {
   frame = requestAnimationFrame(follow)
-  if (busy.value || !cardEl.value) return // stay put until the next spot is there
-  const next = tourLayout(targetEl && isShown(targetEl) ? boxOf(targetEl) : null, cardSize(), screenSize())
-  if (JSON.stringify(next.card) !== JSON.stringify(cardPos.value)) cardPos.value = next.card
-  if (JSON.stringify(next.spot) !== JSON.stringify(spot.value)) spot.value = next.spot
+  const now = performance.now()
+  const passed = now - drawnAt
+  drawnAt = now
+  if (!cardEl.value || (busy.value && !tabEl)) return // stay put until the next spot is there
+  if (targetEl && !busy.value && isShown(targetEl)) bringIntoView(targetEl)
+  const from = scene.value
+  const to = wantedScene()
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const share = still || !from ? 1 : 1 - Math.exp(-passed / GLIDE_MS)
+  const light = (was: Box | null | undefined, box: Box | null) => box && approach(was ?? shrunk(box, 0.6), box, share)
+  const next = { card: from ? approach(from.card, to.card, share) : to.card, spot: light(from?.spot, to.spot), tab: light(from?.tab, to.tab) }
+  if (JSON.stringify(next) !== JSON.stringify(from)) scene.value = next
+  const size = screenSize()
+  if (size.width !== screen.value.width || size.height !== screen.value.height) screen.value = size
 }
 
 function isShown(el: HTMLElement) {
@@ -100,10 +150,12 @@ async function findTarget(name: string): Promise<HTMLElement | null> {
 }
 
 function bringIntoView(el: HTMLElement) {
-  if (getComputedStyle(el).position === 'fixed' || el.closest('.app-sidebar, .mnav')) return
+  if (getComputedStyle(el).position === 'fixed' || el.closest('.app-sidebar')) return
   const header = document.querySelector('.demo-banner')?.getBoundingClientRect().height ?? 0
-  const top = tourScroll(boxOf(el), cardSize(), screenSize(), header)
-  if (top) window.scrollBy({ top, behavior: 'instant' })
+  const { width, height } = screenSize()
+  const bar = shownBox(tabEl)
+  const top = tourScroll(boxOf(el), cardSize(), { width, height: bar ? bar.top : height }, header)
+  if (Math.abs(top) >= 1) window.scrollBy({ top, behavior: 'instant' })
 }
 
 // --- Moving around -------------------------------------------------------
@@ -112,27 +164,44 @@ function focusPrimary() {
   cardEl.value?.querySelector<HTMLElement>('.is-primary')?.focus({ preventScroll: true })
 }
 
+/** Opens the step's page; false when the person chose to stay, with unsaved
+ * figures, on the one they were on. */
+async function openPage(target: TourStep | undefined) {
+  if (!target?.route || route.path === target.route) return true
+  await router.push({ path: target.route, query: target.lastMonth ? { month: previousMonth(todayJst()) } : {} })
+  return route.path === target.route
+}
+
 async function goTo(next: number) {
   if (busy.value) return
   busy.value = true
   try {
     const target = steps.value[next - 1]
-    if (target?.route && route.path !== target.route) {
-      await router.push({ path: target.route, query: target.lastMonth ? { month: previousMonth(todayJst()) } : {} })
-      // Unsaved figures on the page and the person chose to stay with them.
-      if (route.path !== target.route) { close(); return }
+    if (target?.tab) {
+      // The button first, at once; its page follows when it has loaded.
+      targetEl = null
+      tabEl = await findTarget(`tab:${target.tab}`)
+      index.value = next
+      if (!await openPage(target)) { close(); return }
+    } else {
+      if (!await openPage(target)) { close(); return }
+      targetEl = target?.target ? await findTarget(target.target) : null
+      tabEl = null
+      if (!isOpen.value) return
+      index.value = next
+      if (isLast.value) markSeen(auth.role)
     }
-    targetEl = target ? await findTarget(target.target) : null
-    if (!isOpen.value) return
-    index.value = next
-    if (isLast.value) markSeen(auth.role)
-    await nextTick()
-    if (targetEl) bringIntoView(targetEl)
   } finally {
     busy.value = false
   }
   await nextTick()
   focusPrimary()
+  if (step.value?.tab && step.value.target) void lightUpPage(step.value)
+}
+
+async function lightUpPage(of: TourStep) {
+  const el = await findTarget(of.target!)
+  if (step.value?.key === of.key) targetEl = el // unless moved on in the meantime
 }
 
 function close() {
@@ -165,12 +234,19 @@ watch(isOpen, async (open) => {
   window.removeEventListener('keydown', onKeydown, true)
   if (!open) return
   index.value = 0
-  targetEl = null
-  spot.value = null
+  targetEl = tabEl = null
+  scene.value = undefined
   await nextTick()
   window.addEventListener('keydown', onKeydown, true)
   follow()
+  await nextTick()
   focusPrimary()
+})
+
+// Turned the phone, or resized the window across the breakpoint: the same
+// step may be another one now, and its element is another one for sure.
+watch(isMobile, () => {
+  if (isOpen.value && index.value > 0) void goTo(Math.min(index.value, steps.value.length))
 })
 
 let autoStart: ReturnType<typeof setTimeout> | undefined
@@ -189,14 +265,13 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <div v-if="isOpen" class="tour no-print">
-      <div class="tour-shield" :class="{ 'is-dark': !spot }" @wheel.prevent @touchmove.prevent />
-      <div
-        v-if="spot" class="tour-spot"
-        :style="{ left: `${spot.left}px`, top: `${spot.top}px`, width: `${spot.width}px`, height: `${spot.height}px` }"
-      />
+      <div class="tour-shade" :style="{ clipPath: shade }" />
+      <div class="tour-shield" @wheel.prevent @touchmove.prevent />
+      <div v-if="scene?.spot" class="tour-light" :style="px(scene.spot)" />
+      <div v-if="scene?.tab" class="tour-light is-tab" :style="px(scene.tab)" />
       <section
         ref="cardEl" class="tour-card" role="dialog" aria-modal="true" aria-labelledby="tour-title" aria-describedby="tour-body"
-        :style="{ left: `${cardPos.left}px`, top: `${cardPos.top}px` }"
+        :style="{ left: `${scene?.card.left ?? 0}px`, top: `${scene?.card.top ?? 0}px` }"
       >
         <div v-if="step" class="tour-progress">
           <span class="tour-dots" aria-hidden="true">
@@ -205,6 +280,7 @@ onBeforeUnmount(() => {
           <span>{{ index }} / {{ steps.length }}</span>
           <button type="button" class="tour-skip" @click="close">{{ t('tour.skip') }}</button>
         </div>
+        <p v-if="tabName" class="tour-tab-name">{{ tabName }}</p>
         <h3 id="tour-title">{{ title }}</h3>
         <p id="tour-body">{{ body }}</p>
 
@@ -239,22 +315,39 @@ onBeforeUnmount(() => {
   z-index: 1900;
 }
 
+.tour-shade,
 .tour-shield {
   position: absolute;
   inset: 0;
-  touch-action: none;
 }
 
-.tour-shield.is-dark {
+.tour-shade {
   background: rgba(15, 18, 28, 0.62);
 }
 
-.tour-spot {
+.tour-shield {
+  touch-action: none;
+}
+
+.tour-light {
   position: absolute;
   border-radius: 14px;
-  box-shadow: 0 0 0 3px #fff, 0 0 0 200vmax rgba(15, 18, 28, 0.62);
+  box-shadow: 0 0 0 3px #fff;
   pointer-events: none;
-  transition: left 240ms ease, top 240ms ease, width 240ms ease, height 240ms ease;
+}
+
+.tour-light.is-tab::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 3px var(--accent);
+  animation: tour-pulse 1.5s ease-out infinite;
+}
+
+@keyframes tour-pulse {
+  from { transform: scale(1); opacity: 1; }
+  80%, to { transform: scale(1.25); opacity: 0; }
 }
 
 .tour-card {
@@ -268,7 +361,6 @@ onBeforeUnmount(() => {
   background: var(--surface);
   color: var(--text-primary);
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
-  transition: left 240ms ease, top 240ms ease;
 }
 
 .tour-progress {
@@ -310,6 +402,13 @@ onBeforeUnmount(() => {
   margin: 0 0 8px;
   font-size: 19px;
   line-height: 1.4;
+}
+
+.tour-card .tour-tab-name {
+  margin-bottom: 2px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--accent);
 }
 
 .tour-card p {
@@ -367,9 +466,8 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tour-spot,
-  .tour-card {
-    transition: none;
+  .tour-light.is-tab::after {
+    animation: none;
   }
 }
 </style>

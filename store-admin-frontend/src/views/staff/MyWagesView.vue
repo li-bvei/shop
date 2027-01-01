@@ -67,7 +67,7 @@ async function handleDownload(row: WageEmployeeResultRecord) {
 
 <template>
   <div class="my-wages-view">
-    <div class="card">
+    <div class="card" data-tour="my-wages">
       <h3>{{ t('nav.myWages') }}</h3>
       <p class="section-hint">{{ t('wages.myWagesHint') }}</p>
       <el-alert type="info" :closable="false" show-icon class="disclaimer-alert">

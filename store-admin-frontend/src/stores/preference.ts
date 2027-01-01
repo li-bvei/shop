@@ -23,12 +23,16 @@ export const usePreferenceStore = defineStore('preference', {
   actions: {
     /** Called at app boot (only meaningful with a stored token — an
      * anonymous visitor on the login page has no account to fetch a
-     * preference for) and again right after a fresh login succeeds. */
-    async init() {
+     * preference for) and again right after a fresh login succeeds.
+     *
+     * The demo's accounts are shared by all its visitors, so there the
+     * language stays the one this person reads on this device instead of
+     * whatever the account was left in (Chinese, after every restore). */
+    async init(isDemo: boolean | Promise<boolean> = false) {
       if (getAccessToken()) {
         try {
-          const preference = await fetchUserPreference()
-          this.locale = preference.locale
+          const [preference, keepLocale] = await Promise.all([fetchUserPreference(), isDemo])
+          if (!keepLocale) this.locale = preference.locale
           this.theme = preference.theme
         } catch {
           // Stale/invalid token — auth.restoreSession() handles clearing it;

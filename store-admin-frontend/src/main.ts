@@ -94,7 +94,8 @@ const preference = usePreferenceStore()
 // app.mount(). Installing it any earlier would let that guard run while
 // isLoggedIn is still false, bouncing a still-valid session to /login
 // before the stored token had a chance to be checked.
-Promise.all([auth.restoreSession(), preference.init()]).finally(() => {
+const session = auth.restoreSession()
+Promise.all([session, preference.init(session.then(() => auth.isDemo))]).finally(() => {
   app.use(router)
   app.mount('#app')
 })

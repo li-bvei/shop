@@ -5,6 +5,10 @@ import {
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 
+/** The four screens a manager actually lives in: tabs of their own on the
+ * phone's bottom bar, where everything else is behind その他. */
+export const PRIMARY_PATHS = ['/dashboard', '/monthly-analysis', '/daily-report', '/purchasing']
+
 export interface NavItem {
   path: string
   icon: unknown

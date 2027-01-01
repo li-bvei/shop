@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { API_BASE, http, setTokens, clearTokens, getAccessToken, ApiError } from '@/api/http'
+import { useBranchStore } from './branches'
 import { usePreferenceStore } from './preference'
 
 function notifyDemoLeave(explicit: boolean) {
@@ -96,7 +97,7 @@ export const useAuthStore = defineStore('auth', {
       // The boot-time preference.init() in main.ts already ran with no
       // token and settled on defaults — re-run it now that one exists so
       // this account's actual saved locale/theme take effect immediately.
-      await usePreferenceStore().init()
+      await usePreferenceStore().init(this.isDemo)
     },
     async loginDemo(role: 'admin' | 'branch' | 'staff' | 'accountant' = 'admin') {
       const res = await fetch(`${API_BASE}/public/demo-login/`, {
@@ -112,7 +113,7 @@ export const useAuthStore = defineStore('auth', {
       const { access, refresh } = (await res.json()) as { access: string; refresh: string }
       setTokens(access, refresh)
       await this.loadMe()
-      await usePreferenceStore().init()
+      await usePreferenceStore().init(this.isDemo)
     },
     async loadMe() {
       const me = await http.get<MeResponse>('/auth/me/')
@@ -153,6 +154,8 @@ export const useAuthStore = defineStore('auth', {
         notifyDemoLeave(true)
       }
       clearTokens()
+      // The next account to log in here may belong to another company.
+      useBranchStore().$reset()
       this.isLoggedIn = false
       this.account = ''
       this.displayName = ''

@@ -18,6 +18,7 @@ import { useRouter } from 'vue-router'
 import { Download, Printer, Search } from '@element-plus/icons-vue'
 
 import { useAuthStore } from '@/stores/auth'
+import { useGuidedTour } from '@/composables/useGuidedTour'
 import { useIsMobile } from '@/composables/useIsMobile'
 import { usePagedDocumentPrint } from '@/composables/usePagedDocumentPrint'
 import { renderOffscreenPagesToPdf } from '@/utils/pdfExport'
@@ -32,6 +33,7 @@ const { t, locale } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 const isMobile = useIsMobile()
+const { start: startTour } = useGuidedTour()
 
 const search = ref('')
 const pdfDownloading = ref(false)
@@ -147,6 +149,7 @@ const totalSections = computed(() => GUIDE_SECTIONS.length)
           <p class="intro-hint">{{ t('guide.filterHint') }}（{{ visibleSections.length }}/{{ totalSections }}）</p>
         </div>
         <div class="intro-actions no-print" :class="{ 'is-mobile': isMobile }">
+          <el-button type="primary" @click="startTour">{{ t('tour.start') }}</el-button>
           <el-button :icon="Printer" :loading="printing" @click="handlePrint">
             {{ isMobile ? t('common.printShort') : t('guide.print') }}
           </el-button>

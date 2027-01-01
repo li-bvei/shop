@@ -12,9 +12,12 @@
 
 ## 最近一次生产部署
 
-- 日期：2026-12-29，提交 `baeaced`（从 `c8657c4` 升级），无迁移。MySQL 参数变化，所以先 `docker compose stop -t 60 db` 再 `docker compose up -d --no-build`，中断约 17 秒。备份：`/root/shop-backups/shop-before-baeaced-20261229-224429.sql.gz`。
+- 日期：2027-01-01，提交 `0717ce1`（从 `ab6ca9e` 升级），无迁移，只换后端，切换约 3 秒。备份：`/root/shop-backups/shop-before-0717ce1-20270101-210053.sql.gz`。
+- **只重建 backend 时，要接着执行 `docker compose exec -T frontend nginx -s reload`**：nginx 只在启动时查一次后端地址，不重载可能会 502。
+- 回滚到 `ab6ca9e`（未演练）：`docker tag shop-backend:ab6ca9e shop-backend:latest`，再 `docker compose up -d --no-build --no-deps backend`，然后同样重载 nginx；不用恢复备份。
+- 上一次：2026-12-29，提交 `baeaced`（从 `c8657c4` 升级），无迁移。MySQL 参数变化，所以先 `docker compose stop -t 60 db` 再 `docker compose up -d --no-build`，中断约 17 秒。备份：`/root/shop-backups/shop-before-baeaced-20261229-224429.sql.gz`。
 - 回滚到 `c8657c4`（未演练）：没有改数据库结构，只需把两个 `c8657c4` 镜像标成 `latest`，再 `docker compose up -d --no-build backend frontend`，不用恢复备份。
-- 上一次：2026-12-29，提交 `c8657c4`（从 `bf949f7` 升级），15 个迁移（accounts 0006、organizations 0007～0011、branches 0004、billing 0001、dailyreports 0005、dashboard 0001～0002、inventory 0002、paymentmethods 0004、purchasing 0009、staff 0005）。数据库容器因配置变化一起重建，网站中断不到一分钟。
+- 再上一次：2026-12-29，提交 `c8657c4`（从 `bf949f7` 升级），15 个迁移（accounts 0006、organizations 0007～0011、branches 0004、billing 0001、dailyreports 0005、dashboard 0001～0002、inventory 0002、paymentmethods 0004、purchasing 0009、staff 0005）。数据库容器因配置变化一起重建，网站中断不到一分钟。
 - 服务器内存紧张（1.7G 内存，3G swap 几乎用满，同机还有其他项目），没有在服务器上构建，改为本机构建后上传：
 
   ```bash

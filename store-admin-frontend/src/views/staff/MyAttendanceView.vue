@@ -212,7 +212,7 @@ function recordStatusTagType(status: string) {
 <template>
   <div class="my-attendance-view" v-loading="loading">
     <!-- 1. The clock itself -->
-    <div class="card punch-card">
+    <div class="card punch-card" data-tour="punch">
       <div class="punch-head">
         <div>
           <h3>{{ t('attendance.todayTitle') }}</h3>

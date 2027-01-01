@@ -4,13 +4,16 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppSidebar from '@/components/AppSidebar.vue'
 import AppTopbar from '@/components/AppTopbar.vue'
+import GuidedTour from '@/components/GuidedTour.vue'
 import MobileBottomNav from '@/components/mobile/MobileBottomNav.vue'
+import { useGuidedTour } from '@/composables/useGuidedTour'
 import { useIsMobile } from '@/composables/useIsMobile'
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
 const { t } = useI18n()
 const auth = useAuthStore()
+const { start: startTour } = useGuidedTour()
 
 const routeTitleKeys: Record<string, string> = {
   promotions: 'promotions.pageTitle',
@@ -79,6 +82,7 @@ watch(() => route.fullPath, () => { sidebarOpen.value = false })
       <div v-if="auth.isDemo" class="demo-banner no-print">
         <span class="demo-badge">{{ t('demo.badge') }}</span>
         <span class="demo-text">{{ t('demo.bannerText') }}</span>
+        <button type="button" class="demo-tour" @click="startTour">{{ t('tour.start') }}</button>
       </div>
       <div v-else-if="auth.isAccountant" class="readonly-banner is-accountant no-print">
         <span class="readonly-badge">{{ t('readonlyBanner.accountantBadge') }}</span>
@@ -97,6 +101,7 @@ watch(() => route.fullPath, () => { sidebarOpen.value = false })
       </div>
     </div>
     <MobileBottomNav v-if="isMobile" />
+    <GuidedTour v-if="!auth.isSuperuser" />
   </div>
 </template>
 
@@ -171,12 +176,36 @@ watch(() => route.fullPath, () => { sidebarOpen.value = false })
 /* The explanatory half wraps instead of being clipped on a phone — the
    badge alone doesn't say what it means. */
 .demo-text {
+  flex: 1;
   min-width: 0;
+}
+
+.demo-tour {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 4px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: #8a5a00;
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 @media (max-width: 768px) {
   .demo-banner {
-    padding: 8px 14px;
+    gap: 4px 10px;
+    padding: 6px 14px;
+  }
+
+  .demo-text {
+    order: 1;
+    flex-basis: 100%;
+  }
+
+  .demo-tour {
+    margin-left: auto;
   }
 }
 

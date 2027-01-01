@@ -516,7 +516,7 @@ async function handleAddPaymentMethod() {
         </div>
       </div>
 
-      <div class="stat-grid primary-sales-grid">
+      <div class="stat-grid primary-sales-grid" data-tour="daily-sales">
         <div class="stat-tile is-hero">
           <label>{{ t('dailyReport.totalRevenue') }}</label>
           <MoneyInput v-model="data.totalRevenue" />

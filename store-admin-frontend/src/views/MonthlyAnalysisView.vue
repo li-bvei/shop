@@ -758,6 +758,7 @@ async function handlePrint() {
         </el-button>
         <el-button
           v-if="viewMode === 'month'"
+          data-tour="accounting-export"
           :icon="Document"
           @click="accountingExportOpen = true"
         >
@@ -834,7 +835,7 @@ async function handlePrint() {
           </div>
         </section>
 
-        <section class="obsidian-card radar-bento">
+        <section class="obsidian-card radar-bento" data-tour="monthly-highlights">
           <div class="bento-head dark-head">
             <div class="bento-title-group">
               <h3>{{ highlightsTitle }}</h3>

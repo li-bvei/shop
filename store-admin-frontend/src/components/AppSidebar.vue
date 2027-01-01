@@ -15,7 +15,8 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const branchStore = useBranchStore()
-onMounted(() => branchStore.ensureLoaded())
+// Employees have no access to the list of branches, nor a use for it here.
+onMounted(() => { if (auth.role !== 'staff') void branchStore.ensureLoaded() })
 
 // The chain's own name, as entered by the platform super admin (and editable
 // in Settings). The platform console belongs to no single chain, so it shows
@@ -40,14 +41,14 @@ const { navItems, systemItems } = useNavItems()
       <span class="dot" />
       <div class="brand-text">
         <span class="brand-name">{{ brandName }}</span>
-        <small class="brand-sub">{{ $t('nav.brandSub', { count: branchStore.list.length }) }}</small>
+        <small v-if="branchStore.list.length" class="brand-sub">{{ $t('nav.brandSub', { count: branchStore.list.length }) }}</small>
       </div>
       <button type="button" class="close-btn" :aria-label="$t('common.cancel')" @click="$emit('close')">
         <el-icon><Close /></el-icon>
       </button>
     </div>
 
-    <el-menu :default-active="route.path" router class="sidebar-menu">
+    <el-menu :default-active="route.path" router class="sidebar-menu" data-tour="menu">
       <template v-for="item in navItems" :key="item.path">
         <a
           v-if="item.external"

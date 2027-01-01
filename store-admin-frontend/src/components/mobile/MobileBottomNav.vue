@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { More } from '@element-plus/icons-vue'
-import { useNavItems, type NavItem } from '@/composables/useNavItems'
+import { PRIMARY_PATHS, useNavItems, type NavItem } from '@/composables/useNavItems'
 import { useAuthStore } from '@/stores/auth'
 import MobileSheet from '@/components/mobile/MobileSheet.vue'
 
@@ -11,11 +11,10 @@ const router = useRouter()
 const auth = useAuthStore()
 const { navItems, systemItems } = useNavItems()
 
-// The four screens a manager actually lives in. Everything else — and any
+// PRIMARY_PATHS get a tab each. Everything else — and any
 // item the account isn't entitled to, which `navItems` has already dropped —
 // stays reachable through その他, so role/feature gating is exactly the
 // desktop sidebar's, never a second copy of it.
-const PRIMARY_PATHS = ['/dashboard', '/monthly-analysis', '/daily-report', '/purchasing']
 const SHORT_LABEL_KEYS: Record<string, string> = {
   '/dashboard': 'nav.tabHome',
   '/monthly-analysis': 'nav.tabManagement',
@@ -56,7 +55,7 @@ function go(item: NavItem) { moreOpen.value = false; router.push(item.path) }
     </router-link>
     <button
       v-if="overflowItems.length" type="button" class="mnav-tab" :class="{ 'is-active': moreActive }"
-      aria-haspopup="dialog" @click="moreOpen = true"
+      data-tour="menu" aria-haspopup="dialog" @click="moreOpen = true"
     >
       <el-icon :size="24"><More /></el-icon>
       <span class="mnav-label">{{ $t('nav.tabMore') }}</span>

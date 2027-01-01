@@ -390,7 +390,7 @@ const leaderboard = computed(() => {
 
     <!-- Row 1: Unified Obsidian Executive Command Deck (Hero + Action Radar share one cohesive dark surface) -->
     <div class="bento-top" :class="{ 'is-switching': switching }">
-      <section class="obsidian-card hero-command">
+      <section class="obsidian-card hero-command" data-tour="revenue">
         <div class="hero-glow" aria-hidden="true" />
         <div class="hero-body">
           <div class="hero-main">
@@ -470,7 +470,7 @@ const leaderboard = computed(() => {
       </section>
 
       <!-- Right: Matching Obsidian Live Action Radar -->
-      <section class="obsidian-card radar-bento">
+      <section class="obsidian-card radar-bento" data-tour="radar">
         <div class="bento-head dark-head">
           <div class="bento-title-group">
             <h3>{{ t('dashboardRadar.title') }}</h3>

@@ -18,6 +18,7 @@
     "test:payment-mix": "node --experimental-strip-types --test tests/paymentMix.test.ts",
     "test:i18n": "node --experimental-strip-types --test tests/i18nCompile.test.ts",
     "test:daily-report-dirty": "node --experimental-strip-types --test tests/dailyReportDirty.test.ts",
+    "test:guided-tour": "node --experimental-strip-types --test tests/guidedTour.test.ts",
     "lint": "run-s \"lint:*\"",
     "lint:oxlint": "oxlint . --fix",
     "lint:eslint": "eslint . --fix --cache",

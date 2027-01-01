@@ -16,7 +16,8 @@ const { t, locale } = useI18n()
 const auth = useAuthStore()
 const router = useRouter()
 const branchStore = useBranchStore()
-onMounted(() => branchStore.ensureLoaded())
+// Employees have no access to the list of branches, nor a use for it here.
+onMounted(() => { if (auth.role !== 'staff') void branchStore.ensureLoaded() })
 
 // Admins manage every branch, so "all N branches" is accurate for them —
 // a branch account only ever sees its own data, so showing that same pill

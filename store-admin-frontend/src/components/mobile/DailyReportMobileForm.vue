@@ -215,7 +215,7 @@ function applyQuickSuggestion(s: ExpenseSuggestion) {
     </nav>
 
     <!-- 1. basics -->
-    <section v-show="step === 0" class="dmf-card">
+    <section v-show="step === 0" class="dmf-card" data-tour="daily-sales">
       <h2 class="dmf-h">{{ t(`dailyReport.${STEPS[0]}`) }}</h2>
       <div class="dmf-field">
         <label class="dmf-label" for="dmf-person">{{ t('dailyReport.personInCharge') }}</label>

@@ -125,7 +125,7 @@ onMounted(load)
 <template>
   <div class="my-shifts-view" v-loading="loading">
     <!-- Next Shift Hero Banner -->
-    <section class="next-hero">
+    <section class="next-hero" data-tour="next-shift">
       <div class="next-eyebrow">
         <el-icon><Clock /></el-icon>
         <span>{{ t('myShifts.nextShiftTitle') }}</span>

@@ -21,7 +21,7 @@ from branches.models import Branch
 from dailyreports.models import DailyReport
 from dashboard.models import MonthlyClosing, MonthlyExpense
 from organizations.demo import DEMO_ORG_CODE
-from organizations.demo_session import CLOSE_GRACE, IDLE_TIMEOUT, maybe_reset_demo_before_login
+from organizations.demo_session import CLOSE_GRACE, IDLE_TIMEOUT
 from organizations.management.commands.seed_customer_demo import reset_demo_tenant
 from organizations.models import AuditLog, DemoSession, DemoState, Organization, OrganizationFeature
 from organizations.throttling import RegistrationIpThrottle, RegistrationTotalThrottle
@@ -31,6 +31,9 @@ from purchasing.models import PurchaseRecord, Supplier, SupplierMonthlyPayment
 from scheduling.models import SchedulePeriod
 from staff.models import StaffMember
 from wages.models import WageEmployeeResult, WageMonthlyClosing
+
+
+RESET = 'organizations.management.commands.seed_customer_demo.reset_demo_tenant'
 
 
 def _auth_client(user: User) -> APIClient:
@@ -477,7 +480,7 @@ class DemoAutoResetAndPurgeTests(TestCase):
         self.assertTrue(Organization.objects.filter(code='real-shop').exists())
         self.assertFalse(Customer.objects.filter(card_token='demo-card-token-12345').exists())
 
-    def test_a1_auto_reset_on_logout_and_concurrent_session_protection(self):
+    def test_a1_leaving_ends_the_session_and_entering_never_resets(self):
         anon = APIClient()
         # Visitor A enters demo
         r_a = anon.post('/api/public/demo-login/', {'role': 'admin'}, format='json')
@@ -504,12 +507,14 @@ class DemoAutoResetAndPurgeTests(TestCase):
         self.assertEqual(me_after.status_code, 401)
         self.assertIn('demo-session-expired', str(me_after.data))
 
-        # Visitor C enters -> triggers auto-reset and wipes VISITOR_A_TMP_SUPPLIER
-        r_c = anon.post('/api/public/demo-login/', {'role': 'admin'}, format='json')
+        # Visitor C goes straight in: restoring is the background's job
+        # (organizations/tests_demo_restore.py).
+        with patch(RESET) as reset:
+            r_c = anon.post('/api/public/demo-login/', {'role': 'admin'}, format='json')
         self.assertEqual(r_c.status_code, 200)
-        self.assertFalse(Supplier.objects.filter(name='VISITOR_A_TMP_SUPPLIER').exists())
+        reset.assert_not_called()
 
-    def test_a1_pagehide_grace_window_and_date_rollover(self):
+    def test_a1_pagehide_grace_window_and_idle_timeout(self):
         anon = APIClient()
         r_a = anon.post('/api/public/demo-login/', {'role': 'admin'}, format='json')
         self.assertEqual(r_a.status_code, 200)
@@ -522,12 +527,9 @@ class DemoAutoResetAndPurgeTests(TestCase):
         self.assertEqual(client_a.get('/api/auth/me/').status_code, 200)
         self.assertIsNone(DemoSession.objects.first().closed_at)
 
-        # Expire session past idle timeout + simulate date rollover
+        # Expire session past idle timeout
         past = timezone.now() - IDLE_TIMEOUT - timedelta(minutes=1)
         DemoSession.objects.all().update(last_active_at=past)
-        DemoState.objects.filter(key='default').update(last_reset_date=timezone.localdate() - timedelta(days=1))
-        self.assertTrue(maybe_reset_demo_before_login(months=1))
-        self.assertEqual(DemoState.objects.get(key='default').last_reset_date, timezone.localdate())
         # Old idle session fails with 401 demo-session-expired
         self.assertEqual(client_a.get('/api/auth/me/').status_code, 401)
 
@@ -667,25 +669,6 @@ class ReviewFollowUpTests(TestCase):
         res = self.client.post(f'/api/billing/invoices/{ok.id}/mark_issued/')
         self.assertEqual(res.status_code, 200)
         self.assertTrue(AuditLog.objects.filter(action='invoice.unpaid', target_id=str(ok.id)).exists())
-
-    def test_failed_or_blocked_demo_reset_still_lets_the_visitor_in(self):
-        reset_demo_tenant(months=1)
-        Organization.objects.filter(code=DEMO_ORG_CODE).update(name_zh='访客改过')
-        target = 'organizations.management.commands.seed_customer_demo.Command.seed_billing'
-        with patch(target, side_effect=RuntimeError('boom')), self.assertLogs('organizations.demo_session', 'ERROR'):
-            res = APIClient().post('/api/public/demo-login/', {'role': 'admin'}, format='json')
-        self.assertEqual(res.status_code, 200)
-        self.assertTrue(Organization.objects.filter(code=DEMO_ORG_CODE, name_zh='访客改过').exists())
-
-        DemoSession.objects.all().delete()
-        with (
-            patch('organizations.demo_session.demo_reset_lock') as lock,
-            patch('organizations.management.commands.seed_customer_demo.reset_demo_tenant') as reset,
-        ):
-            lock.return_value.__enter__.return_value = False
-            res = APIClient().post('/api/public/demo-login/', {'role': 'admin'}, format='json')
-        self.assertEqual(res.status_code, 200)
-        reset.assert_not_called()
 
     def test_seeding_over_demo_data_from_an_older_version_does_not_double_it(self):
         call_command('seed_customer_demo', months=1, confirm=True, stdout=io.StringIO())

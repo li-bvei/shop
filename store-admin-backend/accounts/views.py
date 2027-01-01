@@ -20,7 +20,7 @@ from organizations.demo import DEMO_ORG_CODE, is_demo_organization
 from organizations.demo_session import (
     close_demo_session,
     create_demo_session,
-    maybe_reset_demo_before_login,
+    repair_demo,
     validate_and_touch_demo_session,
 )
 from organizations.models import AuditLog
@@ -44,17 +44,6 @@ _DEMO_ROLE_USERNAMES = {
 class OrganizationScopedTokenObtainPairView(TokenObtainPairView):
     serializer_class = OrganizationScopedTokenObtainPairSerializer
     throttle_classes = [LoginIpThrottle, LoginAccountThrottle]
-
-    def post(self, request, *args, **kwargs):
-        username = ''
-        if isinstance(request.data, dict):
-            username = str(request.data.get('username') or '').strip()
-        if username and (
-            username in _DEMO_ROLE_USERNAMES.values()
-            or User.objects.filter(username=username, organization__code=DEMO_ORG_CODE).exists()
-        ):
-            maybe_reset_demo_before_login()
-        return super().post(request, *args, **kwargs)
 
 
 class VersionedTokenRefreshSerializer(TokenRefreshSerializer):
@@ -101,19 +90,11 @@ class DemoLoginView(APIView):
         if not target_username:
             raise ValidationError({'role': ['invalid-demo-role']})
 
-        maybe_reset_demo_before_login()
-
-        demo_user = (
-            User.objects
-            .select_related('organization')
-            .filter(
-                username=target_username,
-                is_active=True,
-                organization__code=DEMO_ORG_CODE,
-                organization__active=True,
-            )
-            .first()
-        )
+        # Restoring the demo is the background restorer's job; a visitor only
+        # waits when there is no such account to enter with.
+        demo_user = self._find_user(target_username)
+        if (not demo_user or demo_user.role != role_key) and repair_demo():
+            demo_user = self._find_user(target_username)
         if not demo_user:
             raise NotFound('demo-not-available')
         refresh = OrganizationScopedTokenObtainPairSerializer.get_token(demo_user)
@@ -122,6 +103,20 @@ class DemoLoginView(APIView):
             'refresh': str(refresh),
             'access': str(refresh.access_token),
         })
+
+    @staticmethod
+    def _find_user(username):
+        return (
+            User.objects
+            .select_related('organization')
+            .filter(
+                username=username,
+                is_active=True,
+                organization__code=DEMO_ORG_CODE,
+                organization__active=True,
+            )
+            .first()
+        )
 
 
 class DemoLeaveView(APIView):

@@ -6,6 +6,12 @@
 `main`（线上运行 `baeaced`，2026-12-29 部署；不要部署缺文件的 `9c04146`）
 
 ## 最近完成
+- 2027-01-01 演示店改为后台自动还原（已提交，部署结果见「部署状态」，无 migration）：
+  - 原因：之前访客点「进入演示体验」时先整店重建（约 6000 次数据库操作，线上实测约 7 秒，用户反映 15～30 秒）再放行。现在登录不再触发重建
+  - 新规则（`organizations/demo_session.py`）：后台每 5 分钟看一次；有人用过、现在没人在用、距上次还原满 1 小时（`RESTORE_INTERVAL`）才还原；过了零点没人时也还原一次；没人用过不还原；`--purge` 删掉的演示店不会自己回来
+  - 还原途中有访客进来就放弃、等空了再做；演示账号被访客停用或改了角色时，登录时当场修复（唯一还需要等的情况）
+  - 由 `store-admin-backend/gunicorn.conf.py` 在每个 worker 里启动后台线程；gunicorn 会自动读取此文件，不要删。`manage.py` 命令和测试不会启动它
+  - 测试：后端 767 项全过（新增 `organizations/tests_demo_restore.py` 11 项）；另用 gunicorn 2×2 + 临时数据库实跑，登录 0.02～0.12 秒，离开后自动还原、途中有人进来会让路。未验证：线上
 - 12-29 部署 `baeaced`：无迁移，网站中断约 17 秒；部署前后日报 632、进货 8093 等数量和金额一致。切换前用线上真实数据对比新旧两版，228 项金额全部相同，最慢一次 558 → 136 毫秒。后端内存约 171 → 107 MB。演示店登录、主要接口、月度经营页（电脑/手机宽度）正常。未验证：真手机、实际打印
 - 12-29 月度经营改版（已随 `baeaced` 部署，无 migration）：
   - 页面改成和经营看板同一风格（公共样式抽到 `src/assets/styles/bento.css`，看板外观不变）：上面是营业额、客数、客单价、进货率、目标与月底预计，旁边是「本月重点」；费用科目、税率、每日列表默认折叠；年度页、手机、PDF、Excel 同步
@@ -34,7 +40,7 @@
     - B5 提醒：线上执行 `migrate` 前需先在生产 MySQL 运行一次只读 SQL 检查是否存在重复非空 `jan_code`
   - **A1 公共演示店自动还原 + 清理修复**：
     - `seed_customer_demo.py` 修复 `purge()` 先按依赖顺序清理全部 `promotions` 表再删分店与企业（消除 `ProtectedError`），并将清理+重建合入单一 `transaction.atomic()` + MySQL `GET_LOCK` 并发锁，Web 触发时静默不打印账号密码
-    - 新增 `DemoState` / `DemoSession` 模型与 `organizations/demo_session.py`、`POST /api/public/demo-leave/`：游客点击退出登录、关闭标签页（`pagehide` 60 秒宽限，正常刷新不误杀）、连续 30 分钟无操作或跨日本自然日且无人在线时，下一位访客进入自动还原演示数据；多人同时在线不互踢；失效会话返回 401 `demo-session-expired` 并提示「演示已还原，请重新进入」
+    - 新增 `DemoState` / `DemoSession` 模型与 `organizations/demo_session.py`、`POST /api/public/demo-leave/`：游客点击退出登录、关闭标签页（`pagehide` 60 秒宽限，正常刷新不误杀）、连续 30 分钟无操作都算离开（还原时机已在 2027-01-01 改为后台每小时，见上）；多人同时在线不互踢；失效会话返回 401 `demo-session-expired` 并提示「演示已还原，请重新进入」
   - **A2 模块化开关（库存 / 出勤 / 工资总额 / 税率）**：
     - `FEATURE_REGISTRY` 新增 `attendance`（与 `scheduling` 独立拆开，允许开排班关出勤）、`wages_total`（新建与现有非演示企业默认关闭，关闭时 API 与税理士 ZIP 均不返回工资总额）、`tax`（公司级税率与发票号总开关，取代单店 `enable_tax_invoice`）
     - 关闭 `inventory` 时商品管理同步隐藏低库存阈值；关闭 `attendance` 时排班页隐藏考勤规则与生成实绩按钮；设置页在「关出勤但开工资」时弹出提示
@@ -135,7 +141,7 @@
 - 无
 
 ## 部署状态
-- 线上 = `c8657c4`（2026-12-29 部署，15 个迁移已应用；外网检查正常）
+- 线上 = `baeaced`（2026-12-29 部署，无迁移；之前的 `c8657c4` 已应用 15 个迁移）
 - 服务器内存紧张（1.7G 内存，3G swap 几乎用满），改为在 Mac 上构建镜像再上传，步骤和回滚命令见
   `docs/ai-handoff/04_DEPLOYMENT_RUNBOOK.md`「最近一次生产部署」
 
